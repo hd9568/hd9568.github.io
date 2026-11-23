@@ -1,11 +1,13 @@
 ---
 import { SITE_GITHUB, SITE_NAME } from '../consts';
 import { withBase } from '../lib/blog';
+interface Props { showRss?: boolean }
+const { showRss = true } = Astro.props;
 ---
 <footer class="container site-footer">
   <div class="footer-top">
     <span>© {new Date().getFullYear()} {SITE_NAME}<span class="footer-separator">·</span>理解原理，记录实践。</span>
-    <div><a href={withBase('rss.xml')}>RSS ↗</a><a href={SITE_GITHUB} target="_blank" rel="noreferrer">GitHub ↗</a><a href="#main">回到顶部 ↑</a></div>
+    <div>{showRss && <a href={withBase('rss.xml')}>RSS ↗</a>}<a href={SITE_GITHUB} target="_blank" rel="noreferrer">GitHub ↗</a><a href="#main">回到顶部 ↑</a></div>
   </div>
   <p>个人学习笔记 · 内容包含 AI 辅助生成、人工整理与持续校订。</p>
 </footer>

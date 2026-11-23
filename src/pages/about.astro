@@ -2,43 +2,120 @@
 import BaseHead from '../components/BaseHead.astro';
 import Header from '../components/Header.astro';
 import Footer from '../components/Footer.astro';
-import { SITE_EMAIL, SITE_GITHUB, SITE_NAME, SITE_TITLE } from '../consts';
+import ProfileIcon from '../components/ProfileIcon.astro';
+import { SITE_EMAIL, SITE_GITHUB, SITE_NAME, SITE_TITLE, SITE_ZHIHU, SITE_ORCID, SITE_ORCID_ID } from '../consts';
 import { getBlog, withBase } from '../lib/blog';
 const { posts, groups } = await getBlog();
 ---
 <!doctype html>
 <html lang="zh-CN">
-  <head><BaseHead title={`关于 | ${SITE_TITLE}`} description={`${SITE_NAME}的 AI Infra 学习笔记：从基础知识到源码与系统实践。`} /></head>
+  <head><BaseHead title={`关于 | ${SITE_TITLE}`} description={`认识${SITE_NAME}，了解这份 AI Infra 学习笔记，并访问知乎、GitHub 与 ORCID 个人主页。`} /></head>
   <body>
     <Header />
     <main id="main" class="container about-page">
-      <div class="about-title"><p class="eyebrow accent">ABOUT THE NOTEBOOK</p><h1>你好，我是{SITE_NAME}。</h1><p>在 AI Infra 的世界里，保持好奇，持续学习。</p></div>
-      <div class="about-grid">
-        <section class="about-copy"><h2>一份持续生长的学习笔记</h2><p>这个博客用来整理 AI 基础设施方向的自学内容。从 C++、数据结构和操作系统，到 CUDA 算子、推理框架与分布式训练，把分散的知识连接起来。</p><p>内容包括基础原理、论文精读、源码分析和工程实践。每一篇笔记都是一个理解问题的过程，也是一份留给未来的参考。</p><h2>如何阅读</h2><p>按分类选择一个方向，从感兴趣的主题开始。分类页面按发布时间排序，文章底部可以继续阅读同类笔记；长文也可以通过目录直接定位章节。</p><a class="button primary" href={withBase('blog/')}>打开文章索引 <span aria-hidden="true">↗</span></a></section>
-        <aside class="about-card"><div class="monogram" aria-hidden="true">h.</div><h2>{SITE_NAME}</h2><p class="eyebrow">AI INFRA / NOTES & PRACTICE</p><div class="about-stats"><span><strong>{posts.length}</strong>学习笔记</span><span><strong>{groups.length}</strong>知识分类</span></div><div class="about-links"><a href={SITE_GITHUB} target="_blank" rel="noreferrer">GitHub <span>↗</span></a><a href={`mailto:${SITE_EMAIL}`}>{SITE_EMAIL} <span>↗</span></a><a href={withBase('rss.xml')}>订阅 RSS <span>↗</span></a></div></aside>
+      <section class="profile-hero" aria-labelledby="profile-title">
+        <div class="hero-copy">
+          <p class="eyebrow accent"><span class="eyebrow-line" aria-hidden="true"></span>ABOUT / 个人介绍</p>
+          <h1 id="profile-title">你好，我是<span>{SITE_NAME}</span>。</h1>
+          <p class="hero-description">关注 AI 基础设施、模型与训推优化。<br />读论文，拆源码，把学习中的理解与思考写在这里。</p>
+          <div class="interest-tags" aria-label="关注方向">
+            <span>GPU 编程</span><span>模型与推理</span><span>论文与源码</span>
+          </div>
+          <nav class="profile-links" aria-label="个人主页与联系方式">
+            <a href={SITE_GITHUB} target="_blank" rel="noopener noreferrer"
+              title="GitHub" aria-label="GitHub 个人主页（新窗口打开）"><ProfileIcon name="github" /></a>
+            <a class="zhihu-link" href={SITE_ZHIHU} target="_blank" rel="noopener noreferrer"
+              title="知乎" aria-label={`${SITE_NAME}的知乎主页（新窗口打开）`}><ProfileIcon name="zhihu" /></a>
+            <a class="orcid-link" href={SITE_ORCID} target="_blank" rel="noopener noreferrer"
+              title={`ORCID · ${SITE_ORCID_ID}`} aria-label={`${SITE_NAME}的 ORCID 研究者档案 ${SITE_ORCID_ID}（新窗口打开）`}><ProfileIcon name="orcid" /></a>
+            <a href={`mailto:${SITE_EMAIL}`} title={`邮件 · ${SITE_EMAIL}`}
+              aria-label={`发送邮件至 ${SITE_EMAIL}`}><ProfileIcon name="mail" /></a>
+          </nav>
+        </div>
+        <aside class="notebook-card" aria-label="博客概览">
+          <div class="notebook-top"><span class="eyebrow">THE NOTEBOOK</span><span class="notebook-plus" aria-hidden="true">+</span></div>
+          <div class="monogram" aria-hidden="true">h<span>.</span></div>
+          <p class="notebook-caption">理解原理，记录实践。</p>
+          <dl class="notebook-stats">
+            <div><dt>篇学习笔记</dt><dd>{posts.length}</dd></div>
+            <div><dt>个知识分类</dt><dd>{groups.length}</dd></div>
+          </dl>
+        </aside>
+      </section>
+
+      <div class="about-body">
+        <section class="about-copy" aria-labelledby="notebook-title">
+          <p class="eyebrow section-kicker">NOTES & PRACTICE</p>
+          <h2 id="notebook-title">一份持续积累的学习笔记</h2>
+          <p>从 C++、数据结构和操作系统，到 CUDA 算子、推理框架、分布式训练与搜广推模型，这里整理学习过程中遇到的问题，以及对原理和实现的理解。</p>
+          <p>内容包括基础知识、论文精读、源码分析和工程实践。希望每篇笔记都能把一个问题讲清楚，也为后续学习留下一份可查阅的记录。</p>
+          <div class="reading-guide">
+            <h3>从感兴趣的问题开始</h3>
+            <p>可以按分类寻找主题，也可以从文章索引浏览全部笔记。长文提供章节目录，方便定位具体内容。</p>
+            <a class="button primary" href={withBase('blog/')}>打开文章索引 <ProfileIcon name="arrow" size={16} /></a>
+          </div>
+        </section>
       </div>
     </main>
-    <Footer />
+    <Footer showRss={false} />
   </body>
 </html>
 <style>
-  .about-page { padding-block: 65px 90px; }
-  .about-title { border-bottom: 1px solid var(--line); padding-bottom: 35px; margin-bottom: 40px; }
-  .about-title h1 { font-size: clamp(26px, 4vw, 40px); margin: 16px 0; }
-  .about-title > p:last-child { font-size: 14px; color: var(--muted); margin: 0; }
-  .about-grid { display: grid; grid-template-columns: minmax(0, 630px) 300px; gap: 90px; }
-  .about-copy h2 { font-size: 21px; margin: 5px 0 20px; }
-  .about-copy h2:not(:first-child) { margin-top: 40px; }
-  .about-copy p { font-size: 14px; color: var(--muted); line-height: 2.1; margin-bottom: 18px; }
-  .about-copy .button { margin-top: 16px; }
-  .about-card { padding: 30px; background: var(--soft); border: 1px solid var(--line); border-radius: 5px; align-self: start; }
-  .monogram { font: bold 45px Georgia, serif; color: var(--accent); margin-bottom: 20px; }
-  .about-card h2 { font-size: 20px; margin-bottom: 8px; }
-  .about-card .eyebrow { font-size: 8px; }
-  .about-stats { display: flex; gap: 50px; padding: 25px 0; border-bottom: 1px solid #dce0d4; }
-  .about-stats > span { display: grid; font-size: 10px; color: var(--muted); gap: 4px; }
-  .about-stats strong { font: 25px var(--font-mono); color: var(--ink); }
-  .about-links { display: grid; padding-top: 20px; gap: 14px; }
-  .about-links a { display: flex; justify-content: space-between; font-size: 12px; overflow-wrap: anywhere; }
-  @media (max-width: 850px) { .about-grid { grid-template-columns: 1fr; gap: 40px; } .about-page { padding-top: 38px; } }
+  .about-page { padding-block: 58px 84px; }
+  .profile-hero { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 72px; align-items: center; padding-bottom: 46px; border-bottom: 1px solid var(--line); }
+  .hero-copy > .eyebrow { display: flex; align-items: center; gap: 10px; margin-bottom: 22px; font-size: 10px; }
+  .eyebrow-line { width: 24px; height: 1px; background: currentColor; }
+  h1 { font-size: clamp(30px, 3.6vw, 46px); line-height: 1.5; letter-spacing: -.03em; }
+  h1 > span { color: var(--accent); }
+  .hero-description { font-size: 14px; color: var(--muted); line-height: 2; margin: 18px 0 24px; }
+  .interest-tags { display: flex; flex-wrap: wrap; gap: 8px; }
+  .interest-tags span { border: 1px solid var(--line); padding: 4px 10px; border-radius: 4px; font-size: 11px; color: var(--muted); }
+  .profile-links { display: flex; align-items: center; gap: 8px; margin-top: 18px; margin-left: -10px; }
+  .profile-links a { display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; border-radius: 6px; color: var(--ink); transition: background .2s; }
+  .profile-links a:hover { background: var(--soft); }
+  .profile-links .zhihu-link { color: #0084ff; }
+  .profile-links .orcid-link { color: #a6ce39; }
+  .notebook-card { background: var(--soft); border: 1px solid #dfe2d7; border-radius: 8px; padding: 20px 24px; }
+  .notebook-top { display: flex; align-items: center; justify-content: space-between; }
+  .notebook-top .eyebrow { font-size: 9px; }
+  .notebook-plus { font: 18px var(--font-mono); color: #87917b; }
+  .monogram { font: bold 68px/1 Georgia, serif; color: var(--ink); margin: 15px 0 9px; letter-spacing: -.06em; }
+  .monogram > span { color: var(--accent); }
+  .notebook-caption { font-size: 11px; color: var(--muted); margin-bottom: 18px; }
+  .notebook-stats { display: grid; grid-template-columns: 1fr 1fr; margin: 0; padding-top: 17px; border-top: 1px solid #dce0d4; }
+  .notebook-stats > div { display: flex; flex-direction: column-reverse; gap: 3px; }
+  .notebook-stats > div + div { padding-left: 24px; border-left: 1px solid #dce0d4; }
+  .notebook-stats dt { font-size: 10px; color: var(--muted); }
+  .notebook-stats dd { margin: 0; font: 25px/1.2 var(--font-mono); font-variant-numeric: tabular-nums; }
+  .about-body { padding-top: 38px; }
+  .about-copy { max-width: 720px; }
+  .section-kicker { font-size: 9px; margin-bottom: 13px; }
+  .about-body h2 { font-size: 21px; margin-bottom: 17px; }
+  .about-copy > p:not(.eyebrow) { font-size: 13px; color: var(--muted); line-height: 2.1; margin-bottom: 17px; }
+  .reading-guide { border-top: 1px solid var(--line); margin-top: 25px; padding-top: 23px; }
+  .reading-guide h3 { font-size: 14px; margin-bottom: 9px; }
+  .reading-guide p { font-size: 13px; color: var(--muted); line-height: 2; margin-bottom: 19px; }
+  @media (max-width: 1000px) {
+    .profile-hero { gap: 40px; grid-template-columns: minmax(0, 1fr) 260px; }
+  }
+  @media (max-width: 760px) {
+    .about-page { padding-block: 35px 55px; }
+    .profile-hero { grid-template-columns: 1fr; gap: 28px; padding-bottom: 32px; }
+    .notebook-card { display: grid; grid-template-columns: 1fr 1fr; align-items: center; gap: 10px 25px; padding: 18px 22px; }
+    .notebook-top { grid-column: 1; }
+    .monogram { grid-column: 1; grid-row: 2; margin: 0; font-size: 45px; }
+    .notebook-caption { grid-column: 1; margin: 0; font-size: 10px; }
+    .notebook-stats { grid-column: 2; grid-row: 1 / 4; border: 0; padding: 0; }
+    .notebook-stats > div + div { padding-left: 18px; }
+    .about-body { padding-top: 30px; }
+    .hero-description { font-size: 13px; }
+    .hero-copy > .eyebrow { margin-bottom: 15px; }
+  }
+  @media (max-width: 480px) {
+    .notebook-card { gap: 7px 16px; padding: 16px 18px; }
+    .notebook-stats > div + div { padding-left: 10px; }
+    .notebook-stats dt { font-size: 9px; white-space: nowrap; }
+    .notebook-stats dd { font-size: 23px; }
+    .about-body h2 { font-size: 20px; }
+  }
 </style>
