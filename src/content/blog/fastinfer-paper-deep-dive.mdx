@@ -1,0 +1,240 @@
+---
+title: 'FastInfer 论文精读：剪掉三成权重后，怎样让 Tensor Core 推理真正变快？'
+description: '沿一个 GPU 线程还原 FastInfer 的 TFBE 位图，结合 CUDA 源码讲解权重重建、异步搬运与三级流水线，并核对 H100、RTX 5090 的算子和端到端实验。'
+category: '论文阅读'
+pubDate: '2026-12-03T10:00:00+08:00'
+---
+
+import Equation from '../../components/Equation.astro';
+import PaperFigure from '../../components/PaperFigure.astro';
+import fig1 from '../../assets/fastinfer/fig01-pruning.png';
+import fig2 from '../../assets/fastinfer/fig02-decoder.png';
+import fig3 from '../../assets/fastinfer/fig03-subblocks.png';
+import fig4 from '../../assets/fastinfer/fig04-breakdown.png';
+import fig7 from '../../assets/fastinfer/fig07-tiles.png';
+import fig8 from '../../assets/fastinfer/fig08-tfbe.png';
+import fig9 from '../../assets/fastinfer/fig09-movement.png';
+import fig10 from '../../assets/fastinfer/fig10-pipeline.png';
+import fig11 from '../../assets/fastinfer/fig11-kernels.png';
+import fig12 from '../../assets/fastinfer/fig12-ablation.png';
+import fig13 from '../../assets/fastinfer/fig13-high-sparsity.png';
+import fig14 from '../../assets/fastinfer/fig14-end-to-end.png';
+import fig16 from '../../assets/fastinfer/fig16-more-models.png';
+
+把模型里一半的权重置零，显存可以少读很多数据。到了 Tensor Core 执行乘法的那一刻，每个 GPU 线程却仍要交出一组排好位置的操作数，连被剪掉的零也要放回正确的槽位。这个看似简单的整理动作，在论文对 H100 的一次剖析中，占了 SpInfer 算子运行时间的 **50.6%**。
+
+Jinliang Shi 和 Shigang Li 在 SC26 发表的 [FastInfer](https://doi.org/10.1109/SC51908.2026.00032) 从这里入手：权重可以在部署前重新编码，线程需要哪些元素、先用哪个、后用哪个，也都由指令布局事先确定。把这两件事放在一起，就有机会把每次推理都要做的寻址工作移到离线。论文给出了两项结果：在 H100 上，稀疏矩阵乘法相对 SpInfer 的几何平均加速为 **1.52 倍**；单卡 OPT-30B 在 30%～60% 稀疏率下，端到端吞吐相对 SpInfer 提高到 **1.27 倍**。理解这两个数字，需要从一次解码究竟要搬多少权重说起。
+
+## 1. 小批量解码里，三成稀疏能省下什么
+
+考虑一个线性层，把权重记作 `A`，输入激活记作 `B`。论文采用每个 token 占一列的记法：
+
+<Equation tex={String.raw`C=A B,\qquad A\in\mathbb{R}^{M\times K},\quad B\in\mathbb{R}^{K\times N},\quad C\in\mathbb{R}^{M\times N}.`} />
+
+`K` 是输入通道数，`M` 是输出通道数，`N` 是这次一起计算的 token 数。预填充（prefill）可以同时处理提示词里的多个位置。到了自回归解码，每条活动序列在一步中通常只提供一个新位置，batch 为 8 时，`B` 就只有 8 列。以 FP16 权重为例，只计一次权重读取，稠密计算的算术强度为 `2MNK / (2MK) = N` FLOP/byte。一个权重读进来只服务少量乘加；真实执行还要访问激活、写回结果。于是，压缩体积很大的 `A`，往往比再提高乘法峰值更有用。
+
+<PaperFigure src={fig2} pdf="papers/fastinfer/fig02-decoder.pdf" alt="预填充和逐步解码，以及注意力投影与前馈层的矩阵形状" caption="原论文图 2。右侧蓝色是权重，绿色是激活。被加速的部分包括 QKV 投影、输出投影和前馈网络中的线性层；图中的注意力计算单独计时。" />
+
+对于 OPT-30B，作者在单张 H100、batch 8、输入 64 个 token、生成 512 个 token、权重稀疏率 50% 的设置下，测得稀疏矩阵乘法（SpMM）占端到端时间的 **85.6%**。这里的稀疏专指权重矩阵中零元素的比例，激活保持稠密。非结构化剪枝允许不同位置独立置零，区别于每连续四个位置按固定规则保留两个值的 2:4 稀疏。FastInfer 保留前者的自由度，使用普通稠密 Tensor Core 指令完成乘加。
+
+只要不断提高稀疏率，迟早能少读很多权重；实际模型的质量先给出了约束。原文图 1(a) 用 WikiText 上的困惑度（perplexity，越低越好）衡量 SparseGPT 剪枝后的 OPT 系列。几条非结构化曲线在中等稀疏率下相对平缓，接近 70% 时上升更明显。图 1(b) 的比较恰好相反：在该 H100 测试中，Flash-LLM 和 SpInfer 大约到 70% 才能越过稠密 FasterTransformer 的吞吐线。两个子图合起来说明了作者为什么盯住 **30%～60%**：这是模型尚有使用价值、硬件加速又比较难做的一段。其他模型和下游任务的剪枝质量，需要各自的质量评测。
+
+<PaperFigure src={fig1} pdf="papers/fastinfer/fig01-pruning.pdf" alt="不同剪枝比例下 OPT 的 WikiText 困惑度与 H100 推理吞吐" caption="原论文图 1。上图同时标出了非结构化剪枝曲线和 2:4 结构化点；下图的红线是稠密推理吞吐。两幅图分别回答模型质量和运行速度的问题。" />
+
+## 2. SpInfer 的位图已经很省，时间花在了哪里
+
+Flash-LLM 和 SpInfer 都采用“压缩读取、稠密计算”的做法。Flash-LLM 为每个非零值显式保存一个 16 位位置；SpInfer 用一个 bit 表示一个逻辑位置是否有值，另外把非零权重紧密排列。以 8×8 小块为例，64 个位置只需一个 64 位整数。代价是：看到某个位置为 1，线程只知道“这里有值”，还需要知道这个值排在紧凑数组的第几位。
+
+<PaperFigure src={fig3} pdf="papers/fastinfer/fig03-subblocks.pdf" alt="传统位图按 MMA 子块存储，单个线程需要的位置分布在不同子块" caption="原论文图 3。右上角四种颜色对应同一个左操作数中的四个子块；T0 在每种颜色里都有位置。右下角的 Bitmap 和 Value 按子块组织。" />
+
+看一个 warp（32 个一起执行指令的线程）怎样准备 `m16nNk16` 的左操作数。它覆盖 16 行、16 个归约通道，共 256 个 FP16 位置。图 3 把它画成四个 8×8 子块，每个线程在每个子块负责两个位置。**沿着矩阵看**，一个子块已经连续；**沿着线程 T0 看**，它一次乘法要用的八个位置却分散在四个子块里。
+
+以论文算法 1 为例，线程编号为 `l`，它在一个子块中的第一个目标位是 `2*l`。要找到对应权重，先对该位之前的掩码执行 `popcount`（数出置 1 的位数），得到这个位置在子块非零数组中的排名。处理下一个子块时，还需知道上一个子块**总共有多少个非零值**，才能移动数组基址。连续做四次 MMA，就有 16 个子块位图要检查。每次读取位图、计算排名、递推偏移，都发生在乘法发射之前。
+
+<PaperFigure src={fig4} pdf="papers/fastinfer/fig04-breakdown.pdf" alt="H100 上不同算子的显存加载、操作数重建和乘法时间，以及共享内存读取指令数" caption="原论文图 4。对一块 60% 稀疏的 Llama3 权重，SpInfer 的重建占比为 50.6%，FastInfer 为 12.5%；右图的 LDS 是共享内存加载指令，分别为 1,410 万和 798 万条。" />
+
+这组对照揭示了两个不同的成本：显存加载随压缩而减少，片上整理却可能随编码复杂度而增加。FastInfer 的选择是多存一个小偏移，让线程拿到位图之后就能立即找到属于自己的非零值。
+
+## 3. TFBE：按照线程将要使用的顺序保存权重
+
+### 从一个 64×64 权重块找到一个 lane
+
+TFBE 全称是 **Thread-Fragment Bitmap Encoding**。fragment 指一条矩阵指令分给单个线程的那部分操作数，lane 是线程在 warp 内的编号。默认实现把一块 `64×64` 权重交给一个由四个 warp 组成的计算组。沿行方向，每个 warp 负责 `16×64`；沿 `K` 方向，每 16 列属于一轮乘法，合计四轮。因此，对其中任意一个 lane，都可以预先列出它在四轮中要用的 **4 轮 × 4 个子块 × 2 个 FP16 = 32 个位置**。
+
+<PaperFigure src={fig7} pdf="papers/fastinfer/fig07-tiles.pdf" alt="64 行的 warp-group 块、16 行的 TFBE 块以及最内层 16×16 MMA 块" caption="原论文图 7。竖向四个 warp 合作覆盖 64 行；横向四个 16 列块依次参与同一输出的归约。TFBE 正是在横向跨越了单条 MMA 的编码边界。" />
+
+权重固定后，CPU 按上述顺序遍历这 32 个位置，为每个 lane 写三样东西：
+
+| 数据 | 默认实现中的类型 | GPU 用它做什么 |
+| --- | --- | --- |
+| `Bitmap` | 每个 lane 一个 `uint32_t` | 第 `p` 位对应第 `p` 个逻辑位置；最低位先用 |
+| `Value` | 紧凑排列的 FP16 | 先存第一个 lane 的所有非零，再存第二个；同一 lane 内按消费顺序排列 |
+| `TileOffsets` | 每个 lane 一个 `uint16_t` | 直接定位该 lane 的第一个非零值，单位是 FP16 元素 |
+
+论文图用一个 `Offset` 表达起点。[主机编码函数](https://github.com/ParCIS/FastInfer/blob/7f5fc45ac466586e9e37f19c746e0ed9a08d5516/csrc-h100/SpMM_API.cu#L965-L1143)把地址拆成两级：`TileOffsets_global[g]` 给出第 `g` 块在整个值数组中的基址，`TileOffsets[t]` 给出线程在块内的相对偏移。一个 `64×64` 块最多包含 4,096 个值，16 位足以表示块内偏移。块尾补齐到 8 个 FP16，使下一块从 16 字节边界开始；这些对齐用的零没有对应的置位，不会被还原成额外权重。
+
+### 用图 8 的真实位图解一次码
+
+<PaperFigure src={fig8} pdf="papers/fastinfer/fig08-tfbe.pdf" alt="TFBE 的 16 个子块、前三个线程的位图和偏移，以及线程零重建寄存器的全过程" caption="原论文图 8。读上半部分时跟随同一颜色的线程；读中间那排位图时从右往左，最右侧是第 0 位。下方红框展示 T0 消费位图的顺序。" />
+
+线程 0 的位图是 `0x9B52DED6`，低八位是 `0xD6`。从最低位起读，依次是 `0,1,1,0,1,0,1,1`。值数组的开头则是 `1,5,9,13,14`。将两者配合起来，前八个位置就还原成 `0,1,5,0,9,0,13,14`：碰到 0，就写零；碰到 1，就消费下一个权重。整个字一共置了 19 位，因此线程 1 的起点恰好是 19。下面的 Python 片段可以直接核对原图：
+
+```python
+bitmap = 0x9B52DED6
+values = [1, 5, 9, 13, 14, 16, 19, 20, 22, 24,
+          25, 28, 33, 36, 39, 40, 43, 46, 50]
+
+fragment = []
+cursor = 0
+for pos in range(32):
+    if (bitmap >> pos) & 1:
+        fragment.append(values[cursor])
+        cursor += 1
+    else:
+        fragment.append(0)
+
+assert fragment[:8] == [0, 1, 5, 0, 9, 0, 13, 14]
+assert fragment[-1] == 50 and cursor == len(values) == 19
+```
+
+[CUDA 解码函数](https://github.com/ParCIS/FastInfer/blob/7f5fc45ac466586e9e37f19c746e0ed9a08d5516/csrc-h100/SpMM_Kernel.cuh#L163-L204)里一次处理两位，把两个 FP16 拼成一个 32 位寄存器。`a[i][m]` 中的 `i` 对应第几轮 MMA，`m` 对应该轮的第几个寄存器：
+
+```cpp
+half h0 = (bitmap        & 1u) ? vals[k++] : hzero;
+half h1 = ((bitmap >> 1) & 1u) ? vals[k++] : hzero;
+bitmap >>= 2;
+const half2 h2 = __halves2half2(h0, h1);
+a[i][m] = *reinterpret_cast<const uint32_t*>(&h2);
+```
+
+这里可以解释论文表 II 中一个容易读错的数字：位图加载从 **16 次降到 1 次**，计的是 warp 发出的位图加载指令。旧布局有 `16×8 = 128` 字节位图；新布局是 32 个 lane 各读 4 字节，整个 warp 的位图照样占 `32×4 = 128` 字节。节省的是发指令的次数和反复计算排名的工作。每个位置的判零与写寄存器依然保留，另有每 lane 两字节的偏移要读。在 Mixtral-8×7B 的剖析中，原文报告 warp 级执行指令从 2,790 万降到 1,893 万；SASS 显示条件选值编成了谓词指令，每条 warp 指令平均有 31.79 个活跃线程。
+
+### 多花多少空间
+
+一个默认 WG 块有 128 个消费线程，位图共 512 字节，线程偏移共 256 字节，此外还有块级索引与少量对齐。固定大小的偏移换来了更简单的解码，这笔交换在论文表 III 里很清楚：
+
+| OPT-6.7B 权重稀疏率 | SpInfer 的 TCA-BME 总大小 | TFBE 总大小 | 两者压缩比（原大小 / 压缩后大小） |
+| --- | ---: | ---: | --- |
+| 30% | 9.18 GB | 9.54 GB | 1.39 / 1.34 |
+| 50% | 6.78 GB | 7.14 GB | 1.88 / 1.79 |
+| 70% | 4.38 GB | 4.74 GB | 2.91 / 2.69 |
+
+三个稀疏率下，总大小都相差约 0.36 GB；表中偏移元数据也正好从 30 MB 增至 390 MB。越稀疏，固定元数据在总量里的占比越高。论文还讨论了用 16 位或 64 位位图分别覆盖两轮或八轮 MMA 的可能性；实际报告的性能使用四轮、32 位的配置。
+
+## 4. H100 上，怎样让搬运、重建和乘法同时向前
+
+TFBE 缩短了重建，但即使一个线程可以很快交出权重，Tensor Core 也可能在等下一块激活。FastInfer 在一个线程块里安排一个 warp 负责搬运，四个 warp 合作计算。看图 9 时，重点是两种数据从哪里来、最后在哪里被使用。
+
+<PaperFigure src={fig9} pdf="papers/fastinfer/fig09-movement.pdf" alt="生产 warp 搬运压缩权重和稠密激活，消费 warp 在寄存器中重建 A 并发射 WGMMA" caption="原论文图 9。图把生产者标为 warp 0；公开 H100 v7 内核用 warpId == 4 搬运，warpId < 4 计算。两处的分工相同，编号不同。" />
+
+| 待搬运的数据 | 在显存里的样子 | H100 上的处理 |
+| --- | --- | --- |
+| 压缩权重及其元数据 | `Value`、位图、偏移各是一段连续数据 | 生产 warp 的一个 lane 发起一维 `cp.async.bulk`，把三段数据分别搬进共享内存 |
+| 较宽的激活块 | 每列连续，列与列之间有固定步长 | 规则二维块适合由 `CUtensorMap` 描述，再由 TMA（张量内存加速器）搬运；论文使用 128 字节 swizzle 重排共享内存地址 |
+| 解码时较窄的激活块 | 列数少，但相邻列的起点仍相隔 `K` 个元素 | 使用 LDGSTS 类型的异步拷贝，由一个 warp 的线程共同搬运；小块上可省去二维搬运的启动代价 |
+
+这一选择可以从激活的形状直接推出。要取一个 `64×8` 的 FP16 激活块，每列连续 128 字节，但八列通常分散在显存里。若硬套一维整段拷贝，就要分别描述八段；若每次交给二维引擎，启动成本又会分摊到很少的数据上。公开代码按 `N` 分派内核，`N=8、16、32` 有明确的实例。预填充与解码只是两类常见的形状来源，具体搬运路径应结合实际的 `N` 来读。
+
+### 为什么 A 已经解完，还不能释放共享内存
+
+Hopper 的 `wgmma.mma_async` 让一个 warp-group 的 128 个线程共同发射异步矩阵乘加。在 FastInfer 选用的形式里，**A 是寄存器中的权重片段，B 是共享内存中的激活块**。发射完这条指令，消费线程便有机会开始准备下一块 A；此刻硬件可能还在读取上一块 B。如果生产者提前覆盖共享内存，就会破坏正在执行的乘法。
+
+<PaperFigure src={fig10} pdf="papers/fastinfer/fig10-pipeline.pdf" alt="共享内存生产队列深度四、寄存器计算队列深度二时，三个阶段的时序与屏障" caption="原论文图 10。黄色是搬运，紫色 OR 是操作数重建，绿色是 WGMMA。观察中间一段：三种颜色同时出现，对应三个不同的工作块。" />
+
+内核为此设置两级缓冲。生产队列 `PQSize` 占用共享内存，默认四个槽，每槽一对 `full`、`empty` 屏障；消费队列 `CQSize` 占用寄存器，默认容纳两块重建后的 A。一次稳态迭代中，生产者等待某个槽的 `empty`，发起拷贝；消费者等到 `full`，将 A 解到寄存器，随后用该槽的 B 发射一组 WGMMA。硬件在算第 `i` 块时，消费者可以重建第 `i+1` 块，生产者还可以搬入更靠后的块。
+
+最值得看的源码是[消费循环](https://github.com/ParCIS/FastInfer/blob/7f5fc45ac466586e9e37f19c746e0ed9a08d5516/csrc-h100/SpMM_Kernel.cuh#L1467-L1501)。`wgmma.fence` 约束相关寄存器访问的顺序，`commit_group` 把已发射的乘法组成异步组；两者都不承担“这批计算已经结束”的职责。v7 在处理完一批 `CSIZE` 块后调用 `warpgroup_wait<0>()`，等已提交组完成，再由各消费 warp 的 lane 0 通知相应槽位 `empty`。这道等待保证 B 的生命周期，也解释了图 10 中空槽信号为何出现在乘法之后。
+
+缓冲深度有明确的资源代价。在 50% 稀疏率下，表 IV 的 `4096×14336` 矩阵把生产队列从 4 加深到 8，吞吐由 30.80 升至 31.91 TFLOPS；换成 `8192×28672`，同样调整却从 35.60 降至 33.38。更多槽位占用更多共享内存，可能压低同一 SM 上可驻留的线程块数。消费队列从 2 加深到 4 时，两组实验都变慢，作者归因于寄存器压力。默认 `(4, 2)` 体现的正是这两种资源的折中。
+
+## 5. 算子快在哪里：先看同一块矩阵，再看 52 种形状
+
+### 相同流量下，GPU 做了更多有效工作
+
+论文表 I 的 Qwen 14B 样例提供了一组很干净的对照。SpInfer、只换 TFBE 的 FastInfer-v1、再加流水线的 FastInfer-v2，三者的 DRAM 流量几乎相等：
+
+| H100，Qwen 14B 层 | SpInfer | FastInfer-v1 | FastInfer-v2 |
+| --- | ---: | ---: | ---: |
+| 算子吞吐（TFLOPS） | 12.54 | 15.88 | 19.70 |
+| DRAM 流量（MB） | 88.4 | 88.6 | 88.5 |
+| 共享内存加载指令（百万条） | 5.27 | 3.03 | 2.79 |
+| 每线程寄存器数 | 88 | 75 | 64 |
+| 每线程块动态共享内存（KB） | 12.80 | 13.06 | 29.12 |
+| 每个调度器的活跃 / 可发射 warp 数 | 2.2 / 0.6 | 2.3 / 0.7 | 3.9 / 1.4 |
+
+第一步主要改变线程怎样找权重：v1 的共享内存加载指令少了约 43%，每线程寄存器也少了 13 个。第二步改变不同块的工作怎样重叠：v2 为缓冲多用了共享内存，但调度器能找到的**可发射 warp** 从 0.7 增至 1.4。活跃 warp 只表示正在 SM 上驻留，可发射还要求它当前没有被数据依赖或同步挡住。两个指标一起看，比只看显存带宽更能解释吞吐为何继续增长。
+
+原文图 12 还专门控制了编码比较的基线：在 SpInfer 的 TCA-BME、Acc-SpMM 的 BitTCF 和 Voltrix 的 BMat 中，对每个配置取表现最好的格式作为 `Basic`，在其余执行方式相同的条件下改用 TFBE。作者报告格式一项得到 **1.42 倍**几何平均加速，最高 1.91 倍；进一步引入流水线的消融报告 **1.31 倍**，最高 1.59 倍。图 12 只画两种代表性矩阵，它的比较对象和图 11 的整套算子基准不同。
+
+<PaperFigure src={fig12} pdf="papers/fastinfer/fig12-ablation.pdf" alt="Mixtral 和 Llama3 两种矩阵分别加入 TFBE 与三级流水线后的等效吞吐" caption="原论文图 12。同一组柱子依次表示已有位图格式中的最优者、TFBE、再叠加流水线。横轴的 S 是零值百分比，N 是批大小。" />
+
+### 论文主实验与公开日志的覆盖范围
+
+论文取了 52 种线性层权重矩阵，覆盖 OPT、Llama、Qwen、DeepSeek、Mixtral 等多个系列的 QKV、输出投影和前馈层。图 11 固定 `N=8、16、32`，分别测试 30%、40%、50%、60%、70% 稀疏率。基线中的 `cuBLAS_TC` 使用稠密 Tensor Core，Flash-LLM 和 SpInfer 属于稀疏加载、稠密计算路线；此外还列出了 cuSPARSE、Sputnik、SparTA。开源基准按对应形状和稀疏率生成测试数据，这组实验衡量的是算子耗时。
+
+<PaperFigure src={fig11} pdf="papers/fastinfer/fig11-kernels.pdf" alt="H100 与 RTX 5090 上三种批大小、五种稀疏率时各算子相对稠密 cuBLAS 的加速分布" caption="原论文图 11。左列是 H100，右列是 RTX 5090；横向虚线 1 对应稠密 cuBLAS。每种颜色都有分布，读紫色 FastInfer 时要同时看典型值和较慢形状。" />
+
+| 相对稠密 cuBLAS_TC，H100 | 30% 稀疏 | 40% | 50% | 60% | 70% |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 论文报告的几何平均加速 | 1.22× | 1.33× | 1.44× | 1.55× | 1.62× |
+| 论文报告的最大加速 | 2.59× | 2.65× | 2.72× | 2.89× | 3.03× |
+
+换成稀疏基线，H100 上相对 Flash-LLM、SpInfer 的算子几何平均加速分别是 **1.56×、1.52×**。RTX 5090 上，相对稠密 cuBLAS、Flash-LLM、SpInfer 分别是 **1.67×、2.01×、1.26×**。5090 上的 FastInfer 使用常规 PTX MMA 路径，这套实现没有启用 H100 的 WGMMA 异步计算；同时，作者测得 SpInfer 的重建开销在 5090 上比 H100 低约 46%。因此，虽然 TFBE 在两种 GPU 上都有效，相对 SpInfer 的领先幅度在 5090 上更小。
+
+公开的 [H100 PCIe 运行日志](https://github.com/ParCIS/FastInfer/blob/7f5fc45ac466586e9e37f19c746e0ed9a08d5516/kernel_benchmark/test/logs/launch_log)还能用来回答一个更具体的问题：**30% 稀疏时，任意一层都值得切到 FastInfer 吗？** 这份日志固定 `N=8`，包含 50 种不同的 `(M,K)`，五档稀疏率共 250 组。按[官方汇总脚本](https://github.com/ParCIS/FastInfer/blob/7f5fc45ac466586e9e37f19c746e0ed9a08d5516/kernel_benchmark/result/kernel/all_process.py)的做法，在同一配置取 v1、v2 吞吐的较大值，再除以同一配置的 cuBLAS 吞吐，从日志打印值重算得到：
+
+| H100 PCIe 日志，固定 `N=8` | 30% | 40% | 50% | 60% | 70% |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 50 个形状的几何平均加速（约） | 1.10× | 1.19× | 1.32× | 1.44× | 1.56× |
+| 吞吐低于稠密 cuBLAS 的形状数 | 4 | 4 | 3 | 4 | 4 |
+
+拿日志第一组 `M=2048, K=4096, N=8` 来看：30% 稀疏时，SpInfer、FastInfer-v2、cuBLAS 分别为 **6.74、9.05、9.33 TFLOPS**。这一层已经明显快于 SpInfer，却略慢于稠密库；同一形状到 50% 稀疏时，v2 达到稠密库的约 1.08 倍。这里比较的是每档实测配置，日志里的 Split-K 也随配置变化。部署时按矩阵形状和批大小保留稠密回退，比单设一个全模型稀疏率阈值更可靠。这张表来自现存日志，和论文整体统计的样本范围不同。
+
+吞吐数字还有一个换算细节。[基准代码](https://github.com/ParCIS/FastInfer/blob/7f5fc45ac466586e9e37f19c746e0ed9a08d5516/kernel_benchmark/spmm_test.cu#L677-L721)在预热后用 CUDA event 计时，以稠密等效工作量 `2MNK` 除以平均用时，报出 TFLOPS。对相同形状，这个值的比值就是用时的反比。代码里的 `FastInfer-v1` 对应 `bitmap_v5`；`FastInfer-v2` 在启用 WGMMA 的 H100 基准中取内部 v6、v7 两条流水线路径的较快者，5090 则使用 v6。读日志时应以实际调用及打印逻辑为准。
+
+对极高稀疏率，代价又会变化。TFBE 的每块位图大小固定，普通 Tensor Core 仍做完整块的乘加；专为极稀疏矩阵设计的算子可以只处理很少的非零值。图 13 的统一 FP16 测试里，作者报告 FastInfer 相对使用 CUDA Core 的 GeneralSparse 优势延续到 93%，相对使用 Tensor Core 的 FlashSparse 延续到 95%。曲线继续向右，执行时间的排序发生了变化。
+
+<PaperFigure src={fig13} pdf="papers/fastinfer/fig13-high-sparsity.pdf" alt="60% 至 99% 稀疏率时 FastInfer、GeneralSparse 和 FlashSparse 的执行时间" caption="原论文图 13。纵轴是执行时间，越低越好；这张图与图 11 的加速比纵轴方向不同。极高稀疏率时，跳过空位置的收益更大。" />
+
+## 6. 从一个线性层到整次生成
+
+端到端实验把投影算子接入推理框架，保留了注意力、归一化、采样和多卡通信等工作。主实验设置提示词长 64、生成长 512，批大小为 8、16、32。作者使用 **token / GPU·秒** 衡量单位硬件成本的吞吐。若生成 token 总数为 `G`，各 GPU 的运行时间为 `Tᵢ`，则按论文式 (1)：
+
+<Equation tex={String.raw`Q=\frac{G}{\sum_{i=1}^{n_{\rm GPU}}T_i}.`} />
+
+例如 batch 8、每条生成 512 个 token，分子是 4,096；两张卡如果各运行 `t` 秒，分母是 `2t`。这个指标适合比较同样生成任务的资源效率。首 token 延迟、连续生成时的单步延迟和在线请求尾延迟是另外的测量口径。
+
+<PaperFigure src={fig14} pdf="papers/fastinfer/fig14-end-to-end.pdf" alt="单卡 OPT-30B、双卡 OPT-66B、单张 RTX 5090 OPT-6.7B 的推理吞吐和耗时分解" caption="原论文图 14。从上到下是三套模型与硬件组合；点旁标注的倍数以 FasterTransformer 为基线。最右列为 50% 稀疏时的耗时分解，缺失的吞吐点表示显存不足。" />
+
+| 图 14，30%～60% 稀疏率，几何平均 | 相对 FasterTransformer | 相对 DeepSpeed | 相对 Flash-LLM | 相对 SpInfer |
+| --- | ---: | ---: | ---: | ---: |
+| OPT-30B，1 张 H100 | 1.24× | 1.23× | 1.38× | 1.27× |
+| OPT-66B，2 张 H100，经 NVLink 通信 | 1.17× | 原文未给该均值 | 1.35× | 1.24× |
+| OPT-6.7B，1 张 RTX 5090 | 1.28× | 1.43× | 1.64× | 1.07× |
+
+同一页上容易混淆两个倍数：单卡 OPT-30B 相对 SpInfer 最高 **1.42×**，图 14 中作者标在点旁的数字却是相对 FasterTransformer。右侧时间分解也给出了算子加速和总吞吐之间的联系：被缩短的是线性层中的 SpMM，注意力仍需访问 KV cache，双卡上还需做通信。不同 GPU 数那两行同时换了模型，适合分别评价各自基线下的收益。
+
+论文图 15 将生成长度从 64 扩到 1,024，FastInfer 在所测各点保持吞吐领先。随着上下文继续拉长，注意力每步需要访问的历史 KV 增多，端到端收益会越来越依赖各部分的实际耗时。图 16 则把测试扩展到采用分组查询注意力（GQA，多组查询头共享 KV 头）的模型和混合专家（MoE）模型：在 50% 权重稀疏下，相对使用 cuBLAS_TC 的 vLLM、Flash-LLM、SpInfer，几何平均分别为 **1.36×、1.63×、1.40×**。这里的 vLLM 比较对应图 16 列出的模型、卡数和后端。
+
+<PaperFigure src={fig16} pdf="papers/fastinfer/fig16-more-models.pdf" alt="Llama 3.1、Qwen3 和 Mixtral 模型在单卡及双卡 H100 上的端到端吞吐" caption="原论文图 16。左侧三组为单卡 H100，右侧三组为双卡 H100；图中 vLLM 使用稠密 cuBLAS_TC 后端。" />
+
+复算**绝对吞吐**时还要看分子。[OPT-30B 单卡绘图脚本](https://github.com/ParCIS/FastInfer/blob/7f5fc45ac466586e9e37f19c746e0ed9a08d5516/end2end_inference/result/opt-30b/plot.py#L23-L76)默认按每条样本 `64+512=576` 个 token 计数，也支持从配置名读取覆盖值。论文公式的文字定义只计生成的 512 个。使用默认值且耗时相同时，脚本算出的绝对吞吐高出 `576/512−1 = 12.5%`；同一 batch、各后端采用相同计数时，加速比中的这个因子会抵消。跨报告比较 tokens/s 时，应先统一是否包含输入 token。
+
+## 7. 复现时分开核对权重、输出和速度
+
+**模型质量看剪枝。** TFBE 对已有 FP16 稀疏权重做重排和无损位置编码，零位和非零值可以原样恢复。模型质量取决于哪一批权重被剪掉。图 1 引用 SparseGPT 在 WikiText 上的困惑度实验；公开 [OPT Phase 2 转换脚本](https://github.com/ParCIS/FastInfer/blob/7f5fc45ac466586e9e37f19c746e0ed9a08d5516/end2end_inference/ft_tools/huggingface_opt_convert_Phase2_fastinfer.py#L139-L166)的 `FAKE_SPARSITY` 开关默认打开，用 `binomial(..., p=0.5)` 生成随机掩码，便于制造性能测试输入。这里 `p` 是**保留概率**。评估真实模型质量时应使用经过目标剪枝算法处理的检查点，关掉随机掩码，用同一分词器和评测数据测困惑度或下游任务分数。
+
+**算子正确性看同一份输入。** 正确的参照是把同一份已剪枝权重还原为稠密矩阵，再与同一激活相乘。基准中的 `TotalAbsError` 把每个输出元素相对 cuBLAS 的绝对差累加，数值受输出大小和浮点累加顺序影响。以 Split-K 为例，K 方向拆成多个分区可以增加并行的线程块数；[归约内核](https://github.com/ParCIS/FastInfer/blob/7f5fc45ac466586e9e37f19c746e0ed9a08d5516/csrc-h100/Reduction_Kernel.cuh)读取 FP16 部分和，在 FP32 中累加后写回 FP16。这样的中间舍入可能造成数值差异。排查时可以先逐元素核对位图还原的权重，再检查乘积的最大绝对误差和相对误差，把格式错误与归约误差分开。
+
+**性能复现要保留硬件与配置。** 作者的流程先按目标 GPU 编译内核，再将权重按张量并行卡数转换并编码，最后运行相应批大小的推理基准。默认编码器按完整 `64×64` 块遍历；其他形状要检查尾块处理或补齐策略。Split-K 较大时，还有额外工作区和一次归约的开销。论文报告离线转换 OPT-6.7B 用时 **39 秒**，OPT-66B 用时 **316 秒**；固定权重后可以跨请求重复使用，权重或分片布局变化后则要重新准备。
+
+论文末页给出了独立的制品评估记录：获授 **Artifacts Available**，`Functional` 和 `Replicated` 两栏未获徽章。评估者在 H100 SXM 环境尝试构建，一套镜像的 CUDA 版本不匹配，另一套在 Sputnik 消费 glog 头文件时失败，未在评审期内跑完实验。因此，上文的主实验数字来自论文，`N=8` 的子集来自作者公开日志的重算，两者都可追溯到具体材料。
+
+FastInfer 最有价值的设计选择，可以回到图 8 的线程 0 来看：它要交出的 32 个 FP16 位置，在权重部署之前就已确定。TFBE 花两个字节记录这个线程的起点，把 16 次跨子块查找换成一次位图加载和一次顺序取值。H100 的流水线进一步利用这段已经缩短的重建过程，让下一块权重的准备与当前块的乘法重叠。也正因如此，在 DRAM 流量几乎不变、权重文件甚至略大的情况下，一层矩阵乘法仍然可以明显加快。
+
+## 原文与代码
+
+- Jinliang Shi, Shigang Li. [FastInfer: Breaking the Low-to-Moderate Sparsity Barrier for Efficient LLM Inference](https://www.computer.org/csdl/proceedings-article/sc/2026/478900a414/2lkuzxWhgVW), SC26, pp. 416–432。文中插图取自论文原图，图号沿用原文；点开可放大查看。
+- [FastInfer 公开源码及运行说明](https://github.com/ParCIS/FastInfer/tree/7f5fc45ac466586e9e37f19c746e0ed9a08d5516)；[论文附录列出的 Zenodo 制品](https://doi.org/10.5281/zenodo.21840662)。
+- [NVIDIA PTX ISA：异步 warp-group 矩阵乘加](https://docs.nvidia.com/cuda/parallel-thread-execution/#asynchronous-warpgroup-level-matrix-instructions)，可对照寄存器片段、共享内存描述符与异步组的语义。
+- Frantar, Alistarh. [SparseGPT: Massive Language Models Can Be Accurately Pruned in One-Shot](https://proceedings.mlr.press/v202/frantar23a.html), ICML 2023。对应原文图 1 的剪枝背景。
