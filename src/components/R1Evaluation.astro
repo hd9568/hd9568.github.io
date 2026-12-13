@@ -1,0 +1,33 @@
+---
+const rows = [
+  { label: 'RL 开始时', score: 15.6, metric: 'pass@1' },
+  { label: 'RL 训练后', score: 71.0, metric: 'pass@1' },
+  { label: '训练后，64 次采样投票', score: 86.7, metric: 'cons@64' },
+];
+---
+<figure class="r1-results">
+  <figcaption><strong>R1-Zero 在 AIME 2024 上的得分</strong></figcaption>
+  {rows.map(({label, score, metric}, i) => <div class:list={['result', { voting: i === 2 }]}>
+    <span>{label} <small>{metric}</small></span>
+    <div class="bar" aria-hidden="true"><i style={`width:${score}%`}></i></div>
+    <b>{score.toFixed(1)}%</b>
+  </div>)}
+  <div class="legend">前两行比较单次采样正确率；虚线以下改变了评测时的采样预算。数据见<a href="https://arxiv.org/html/2501.12948v1#S2.SS2.SSS4">原报告 §2.2.4 与表 2</a>。</div>
+</figure>
+<style>
+  .r1-results { margin: 1.6em 0; padding: clamp(14px, 3vw, 24px); background: var(--white); border: 1px solid var(--line); border-radius: 6px; }
+  figcaption { margin-bottom: 14px; font-size: 16px; }
+  .result { display: grid; grid-template-columns: minmax(12em, 1fr) minmax(40px, 1.8fr) 4em; align-items: center; gap: 10px; font-size: 13px; margin: 7px 0; }
+  small { color: #545a50; font-family: var(--font-mono); }
+  .result b { text-align: right; font-variant-numeric: tabular-nums; }
+  .bar { background: var(--soft); height: .65em; }
+  .bar i { display: block; height: 100%; background: #677858; }
+  .voting { border-top: 1px dashed var(--line); margin-top: 10px; padding-top: 10px; }
+  .voting i { background: var(--accent); }
+  .legend { margin-top: 12px; color: #545a50; font-size: 13px; }
+  @media (max-width: 560px) {
+    .result { grid-template-columns: 1fr 4em; gap: 2px 10px; }
+    .result span { grid-column: 1/-1; } .bar { grid-column: 1; }
+  }
+  @media print { .r1-results { break-inside: avoid; } }
+</style>

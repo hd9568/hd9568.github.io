@@ -1,0 +1,63 @@
+---
+// A binary outcome, four completions, and population standard deviation.
+const cases = [
+  { id: 'mixed', label: '两条答对', answers: [64, 32, 128, 64] },
+  { id: 'one', label: '一条答对', answers: [64, 32, 128, 32] },
+  { id: 'none', label: '全部答错', answers: [16, 32, 128, 32] },
+  { id: 'all', label: '全部答对', answers: [64, 64, 64, 64] },
+].map((c) => {
+  const rewards = c.answers.map((x) => Number(x === 64));
+  const mean = rewards.reduce((a, b) => a + b, 0) / rewards.length;
+  const std = Math.sqrt(rewards.reduce((a, b) => a + (b - mean) ** 2, 0) / rewards.length);
+  const adv = rewards.map((r) => std ? (r - mean) / std : 0);
+  return { ...c, rewards, mean, std, adv };
+});
+const signed = (v: number) => v === 0 ? '0' : `${v > 0 ? '+' : '−'}${Number(Math.abs(v).toFixed(2))}`;
+---
+<figure class="group-rewards">
+  <figcaption><strong>四次采样，同一道 KV cache 题</strong><span>切换采样结果，查看每条回答对策略更新的贡献方向。</span></figcaption>
+  <fieldset>
+    <legend class="sr-only">选择一组采样结果</legend>
+    <div class="choices">
+      {cases.map((c, i) => <label><input type="radio" name="kv-group-case" value={c.id} checked={i === 0} /><span>{c.label}</span></label>)}
+    </div>
+    {cases.map((c) => <div data-case={c.id} class="scenario">
+      <div class="group-stats">组均值 {Number(c.mean.toFixed(2))}<span> / </span>标准差 {Number(c.std.toFixed(3))}</div>
+      <div class="samples">
+        {c.answers.map((value, i) => <div class="sample">
+          <small>回答 {i + 1}</small><b>{value} MiB</b>
+          <span>奖励 {c.rewards[i]}</span><em>优势 {signed(c.adv[i])}</em>
+        </div>)}
+      </div>
+    </div>)}
+  </fieldset>
+  <div class="note">按总体标准差手算；全组同分时取零优势。仅展示结果奖励项。算法依据：<a href="https://arxiv.org/html/2402.03300v2#S4">DeepSeekMath §4.1</a>。</div>
+</figure>
+<style>
+  .group-rewards { margin: 1.7em 0; padding: clamp(14px, 3vw, 24px); border: 1px solid var(--line); border-radius: 6px; background: var(--white); }
+  figcaption strong, figcaption span { display: block; }
+  figcaption strong { font-size: 16px; }
+  figcaption span, .note { font-size: 13px; color: #545a50; }
+  fieldset { padding: 0; margin: 14px 0 10px; border: 0; min-inline-size: 0; }
+  .choices { display: flex; flex-wrap: wrap; gap: 6px; }
+  label { position: relative; cursor: pointer; }
+  label input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+  label span { display: block; padding: 3px 10px; border: 1px solid var(--line); border-radius: 4px; font-size: 13px; }
+  label input:checked + span { color: var(--white); background: var(--ink); border-color: var(--ink); }
+  label input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .scenario { display: none; }
+  fieldset:has(input[value="mixed"]:checked) [data-case="mixed"],
+  fieldset:has(input[value="one"]:checked) [data-case="one"],
+  fieldset:has(input[value="none"]:checked) [data-case="none"],
+  fieldset:has(input[value="all"]:checked) [data-case="all"] { display: block; }
+  .group-stats { margin: 12px 0 6px; font-size: 13px; font-variant-numeric: tabular-nums; }
+  .group-stats span { color: var(--muted); }
+  .samples { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+  .sample { display: grid; padding: 8px 12px; border: 1px solid var(--line); border-radius: 3px; font-size: 13px; }
+  .sample b, .sample em { font-variant-numeric: tabular-nums; }
+  .sample small { color: #545a50; }
+  .sample b { font-size: 16px; }
+  .sample em { font-style: normal; font-weight: 650; }
+  @media (max-width: 570px) { .samples { grid-template-columns: repeat(2,minmax(0,1fr)); } }
+  @media print { .choices { display: none; } .group-rewards { break-inside: avoid; } }
+</style>

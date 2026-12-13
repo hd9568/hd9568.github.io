@@ -1,0 +1,132 @@
+---
+title: '强化学习知识梳理'
+description: '从奖励、回报和价值讲到策略梯度，再看 PPO、RLHF 和 GRPO 如何训练语言模型，以及推理引擎在 rollout 中承担的工作。'
+category: '论文阅读'
+pubDate: '2026-12-13T12:00:00+08:00'
+---
+
+import Equation from '../../components/Equation.astro';
+import GroupRewardExample from '../../components/GroupRewardExample.astro';
+import R1Evaluation from '../../components/R1Evaluation.astro';
+
+我平时主要做大模型推理。看 RL 训练框架时，rollout 这部分比较熟悉：一批 prompt 进来，引擎分配 KV cache，逐步采样，最后返回生成的 token 和对应的 logprob。我想补一补的是后面这段：训练器拿到一条回答，知道它答对了，究竟凭什么调整其中每个 token 的概率？带着这个问题读了几篇经典论文，把笔记整理在这里。
+
+## 1. 奖励、回报和价值
+
+先用一道熟悉的题。单层 attention，batch 为 1，序列长 4,096，有 32 个 KV 头，每头 128 维，K 和 V 都用 FP16。忽略对齐和分页，K 占 `4096 × 32 × 128 × 2` 字节，也就是 32 MiB；再算上 V，一共 **64 MiB**。假设模型独立做四遍，分别答出 `64、32、128、64 MiB`。判题程序看最终答案，给四条回答打分：`1、0、0、1`。
+
+在强化学习里，语言模型就是**策略** `π`。题目和已生成的前缀构成当前状态 `sₜ`，从词表选出的下一个 token 是动作 `aₜ`。生成一个 token，状态就多一个 token。这样一直采到结束，得到一条轨迹，也就是一次 rollout。训练希望提高的是策略在题目分布上的期望回报。
+
+| 量 | 定义 | 在这个例子里 |
+| --- | --- | --- |
+| 奖励 `rₜ` | 这一步收到的反馈 | 中途为 0，结束时按答案给 1 或 0 |
+| 回报 `Gₜ` | 从这一步到结束的折扣奖励之和 | 取折扣 `γ=1`，一条答对的轨迹上，每一步的回报都是 1 |
+| 价值 `Vπ(sₜ)` | 从这个状态按当前策略继续走，回报的期望 | 给定题目和一段前缀，接下来采样到正确答案的概率 |
+
+注意回报和价值的区别。模型写完“K 占 32 MiB”之后，假设从这个前缀续写的成功率是 70%，那么前缀的价值就是 0.7。这一次它可能漏掉 V，最后得到 0 分。可以多次续写同一前缀，拿实际回报的平均值估计那 0.7。这是蒙特卡洛估计，代价是每次都要等回答结束。
+
+[Sutton 的时序差分学习（1988）](https://doi.org/10.1007/BF00115009)提供了另一种估法。既然两个相邻状态的回报只差一步，就可以用本步奖励和下一状态的价值，修正当前预测：
+
+<Equation tex={String.raw`\delta_t=r_t+\gamma V(s_{t+1})-V(s_t),\qquad V(s_t)\leftarrow V(s_t)+\alpha\,\delta_t.`} />
+
+假设当前前缀的估值是 0.4，加一个 token 后的估值是 0.7。取 `γ=1`，本步没有奖励，TD 误差就是 `0+0.7−0.4=0.3`，当前估值沿这个差值上调，幅度由学习率 `α` 决定。好处是只看一次转移就能更新；如果下一步的估值偏高，误差也会往前传。这种用一个估计值更新另一个估计值的做法叫 **bootstrapping**。
+
+状态价值还能再细分。`Q(s,a)` 指在状态 `s` 先做动作 `a`，随后按给定策略行动的期望回报。[Q-learning（1992）](https://doi.org/10.1007/BF00992698) 学的是最优动作价值，更新目标取 `rₜ + γ maxₐ′ Q(sₜ₊₁,a′)`。采样时可以偶尔随机选动作，计算目标时则取下一状态中 Q 值最大的动作。收集样本和学习目标使用不同策略，叫作 **off-policy**。
+
+[DQN（2015）](https://www.nature.com/articles/nature14236) 把 Q-learning 用到了 Atari。卷积网络读入连续几帧画面，为每个手柄动作输出一个 Q 值。这里有两个实现细节：过去的转移存进 replay buffer，随机抽 minibatch，避免一个 batch 全是相邻几帧；计算更新目标另用一份定期同步的 target network，否则一次梯度更新会同时改变回归值和回归目标。早期深度 RL 的代表作，已经有相当一部分工作在处理训练数据从哪里来、哪一版参数负责算目标。
+
+## 2. 对策略求梯度
+
+语言模型本来就给出了下一个 token 的概率，可以直接优化这套概率。[Williams 的 REINFORCE（1992）](https://doi.org/10.1007/BF00992696) 给出了做法。固定题目 `x`，用 `y` 表示一条完整回答，判题分数记作 `R(x,y)`。先只考虑终局奖励：
+
+<Equation tex={String.raw`\begin{aligned}J(\theta)&=\sum_y \pi_\theta(y\mid x)R(x,y),\\ \nabla_\theta J&=\mathbb E_{y\sim\pi_\theta}\!\left[R(x,y)\sum_t\nabla_\theta\log\pi_\theta(y_t\mid x,y_{<t})\right].\end{aligned}`} />
+
+第一行是对所有可能回答的得分取期望。求导时，给定回答 `y`，判题结果已经确定，只有生成这条回答的概率依赖 `θ`。用 `∇π = π ∇log π` 把梯度写成期望，就能用采样来估计。又因为整条回答的概率等于各步条件概率之积，取对数后，才有了第二行对 token 的求和。
+
+写成代码，单条样本的 loss 只有 `-reward * logp.sum()`。答对得 1 分，就沿着提高这条回答对数概率的方向走一步；答错得 0 分，这条样本的梯度也是 0。这个形式和监督微调（SFT）的交叉熵很像。区别在数据：SFT 拿到的是参考解答；这里用的是模型自己采出来的回答，连后半段训练时看到哪些前缀，都取决于前半段生成了什么。判题程序只提供一个权重，无需参与反向传播。
+
+还可以给分数减一个只依赖状态的基线 `b(sₜ)`。理由很短：固定状态，对动作求期望，`∑ₐ π(a|s)∇log π(a|s) = ∇∑ₐ π(a|s) = 0`。减去基线以后，期望梯度不变。沿用前面的 0.7，如果拿前缀价值做基线，从这里续写答对，权重为 `1−0.7=+0.3`；答错则为 `0−0.7=−0.7`。一次原本梯度为零的失败，也能用来下调所选动作的概率。
+
+这就有了 **actor-critic** 的分工。actor 负责采样，critic 估计各前缀的价值。某个动作相对于该状态下平均选择能多得到多少回报，称为优势，写成 `Aπ(s,a)=Qπ(s,a)−Vπ(s)`。实际训练用轨迹估计这个差值。[GAE](https://arxiv.org/abs/1506.02438) 把当前和后续的 TD 误差按 `(γλ)ᵏ` 加权相加。`λ=0` 时只用当前一步；完整轨迹上取 `λ=1`，中间价值项会相消，得到实际回报减去当前价值。
+
+经典工作里还有一条不同的路线。[AlphaGo Zero（2017）](https://www.nature.com/articles/nature24270#Fig1) 在每次落子前做蒙特卡洛树搜索。根节点各分支的访问次数归一化后，成为策略头的训练目标；整盘结束后，用实际胜负训练价值头。下一盘自我对弈再用新网络做搜索。单看 loss，会看到熟悉的交叉熵和回归；把相邻两轮连起来，才能看到网络如何参与生成自己的下一批训练数据。
+
+## 3. PPO
+
+生成长回答花时间，一批轨迹只用一次有点浪费。但在同一批回答上做第二步梯度更新时，采出它们的模型已经是旧版本。[PPO（2017）](https://arxiv.org/abs/1707.06347) 的常用实现 PPO-Clip 保存采样时的 logprob，在同一前缀、同一 token 上比较当前策略和旧策略的概率：
+
+<Equation tex={String.raw`\begin{aligned}\rho_t&=\frac{\pi_\theta(a_t\mid s_t)}{\pi_{\rm old}(a_t\mid s_t)},\\ L_t^{\rm clip}&=\min\!\left(\rho_t\hat A_t,\ \operatorname{clip}(\rho_t,1-\epsilon,1+\epsilon)\hat A_t\right).\end{aligned}`} />
+
+训练要最大化第二行。举个数值例子：取 `Â=+1`，裁剪参数 `ε=0.2`，一个 token 的概率从 `0.20` 升到 `0.26`，比率是 `1.30`，代入第二行得到 `min(1.30,1.20)=1.20`。即使把概率继续推高，这条样本也不再提供额外收益。若 `Â=−1`，概率从 `0.20` 降到 `0.14`，则取 `min(−0.70,−0.80)=−0.80`，继续压低也没有收益。
+
+裁剪约束的是这个样本在目标函数里的贡献，参数更新还会受到其他 token 的影响。实际做法是在一批数据上更新少量轮次，然后重新采样。和 DQN 对照，DQN 留一份旧网络是为了计算相对稳定的价值目标；PPO 留下 `old_logp`，是为了知道这些动作当初以多大的概率被选中。
+
+## 4. RLHF 与 DPO
+
+KV cache 的题有标准答案，开放式对话通常没有。让人比较两条回答的好坏，往往比要求他给单条回答打一个可复用的绝对分数容易。[Christiano 等（2017）](https://arxiv.org/abs/1706.03741) 先让人比较两段行为轨迹，用比较结果拟合奖励函数，再用它评价新轨迹。[InstructGPT（2022）图 2](https://arxiv.org/abs/2203.02155) 中有三种不同用途的数据：
+
+1. **人工示范。** 标注者写出合适的回答，用这些回答做 SFT，得到策略的初始版本。
+2. **候选回答的排序。** 针对同一提示生成多个回答，请标注者排序。若 `y⁺` 优于 `y⁻`，奖励模型（RM）就提高 `sigmoid(r(x,y⁺)−r(x,y⁻))`，学会给优选回答打更高分。
+3. **策略新生成的回答。** 固定 RM 给完整回答打分，critic 预测各前缀的回报，用优势估计做 PPO 更新。InstructGPT 还在逐 token 奖励中加入相对 SFT 参考策略的 KL 惩罚，给偏离参考模型的行为加上代价。
+
+读实现时，容易把 `old` 和 `ref` 看成同一份模型。`old_logp` 记录本批动作的采样概率，下一批要换；`ref_logp` 来自冻结的参考模型，跨批次也可以不换。更新时重新算的 `logp` 才要保留梯度。同样要分清的是 RM 和 critic：前者读完整回答并预测偏好分，后者读到半截就要估计按当前策略继续生成的回报。
+
+[DPO（2023）](https://arxiv.org/abs/2305.18290) 沿用了人类偏好对，但改了训练方法。对于带 KL 正则的奖励最大化问题，最优策略对应的奖励可以写成 `β log(π(y|x)/πref(y|x)) + C(x)`。同一道题的两个回答相减，`C(x)` 就消掉了。把它代回偏好模型，就能直接用策略的对数概率训练：让优选回答相对参考模型的增量高于劣选回答。标准离线 DPO 的训练器只需读固定的偏好对，无需单独训练 RM，也无需在参数更新之间反复启动 rollout。
+
+## 5. GRPO
+
+在 PPO 里，critic 要预测给定前缀的回报。如果只比较同一道题的几条回答，可以省掉这份价值模型。[DeepSeekMath（2024）§4.1](https://arxiv.org/html/2402.03300v2#S4) 提出的 GRPO 为同一 prompt 采样一组回答。在结果监督版本里，第 `i` 条回答的分数减去组均值，再除以组内标准差：
+
+<Equation tex={String.raw`\hat A_i=\frac{R_i-\bar R}{\sigma_R+\varepsilon}.`} />
+
+回到第一节的四个分数 `1、0、0、1`。均值为 `0.5`，按总体标准差算也是 `0.5`，四条回答的优势近似为 `+1、−1、−1、+1`。公式里的 `ε` 是避免除零的小量。回答内每个生成 token 共用该回答的优势，各自计算新旧策略的概率比。DeepSeekMath 仍使用裁剪目标和相对参考策略的 KL 项。
+
+<GroupRewardExample />
+
+全对和全错两种情况，训练日志里的平均奖励分别为 1 和 0，结果奖励项给出的优势却全是 0。这个细节会直接影响 rollout 的有效产出。假设各回答独立，单次答对概率为 `p`，一组采 `G` 条，组内既有对又有错的概率是 `1 − pᴳ − (1−p)ᴳ`。取 `G=4`，单次正确率为 50% 时，有 87.5% 的组能提供对照；如果题目太难，单次正确率只有 1%，这一比例就只剩 3.94%。[DAPO（2025）](https://arxiv.org/abs/2503.14476) 会丢掉全对和全错的题组，继续采样补足训练批次。训练器少收了无效组，推理引擎实际生成的回答可能更多。
+
+在这道题上，只验最后的 64 MiB，也有明显局限：中间算错两次、结果恰好抵消，照样得 1 分。整条回答共享一个优势，判题器并没有指出哪个 token 写错了。要对解题步骤逐一给分，需要引入过程反馈。DeepSeekMath 同时讨论了过程监督和结果监督，用的评分器也可以是学习得到的奖励模型。
+
+后来读到 **RLVR**，可以把它和 GRPO 分开记。RLVR 指用可验证的结果给奖励，GRPO 是利用奖励更新策略的一种算法。[DeepSeek-R1 报告（2025 年 1 月版）§2](https://arxiv.org/html/2501.12948v1#S2) 里，R1-Zero 从预训练好的 DeepSeek-V3-Base 直接做 RL，数学题核对答案，部分编程题跑测试，另有格式奖励。正式的 R1 多了几个阶段：先用冷启动数据做 SFT，再做推理任务的 RL；随后筛选生成结果，和其他任务数据一起做 SFT，最后再做覆盖更多场景的 RL。
+
+<R1Evaluation />
+
+这组数里我更关心 **71.0%**。它和起点的 15.6% 都是 pass@1，可以对照训练前后随机采一条的答对率。86.7% 用的还是那组训练好的权重，只是每题生成了 64 条并按答案投票。把后一个数标成单次生成的正确率，会高估训练收益，也漏算推理成本。
+
+## 6. Rollout 与参数更新
+
+把同步 GRPO 的一轮训练写开，推理引擎和训练器的交界就在 `ids` 和 `old_logp`。下面只保留结果奖励的裁剪项，按原始 GRPO 的方式先在每条回答内平均，再对回答平均。`mask` 只覆盖真实生成的 token。
+
+```python
+with torch.no_grad():
+    ids, mask, old_logp = rollout.sample(prompts, group_size)
+    reward = verifier(prompts, ids)               # [题目数, 组大小]
+    mean = reward.mean(1, keepdim=True)
+    std = reward.std(1, correction=0, keepdim=True)
+    adv = ((reward - mean) / (std + 1e-6)).unsqueeze(-1)
+
+for _ in range(update_epochs):
+    logp = actor.response_logprobs(prompts, ids)
+    ratio = (logp - old_logp).exp()               # old_logp 固定
+    clipped = ratio.clamp(0.8, 1.2)
+    gain = torch.minimum(ratio * adv, clipped * adv)
+    seq_gain = (gain * mask).sum(-1) / mask.sum(-1).clamp_min(1)
+    optimizer.zero_grad()
+    (-seq_gain.mean()).backward()
+    optimizer.step()
+
+rollout.load_weights(actor)
+```
+
+两次算 logprob 的 GPU 负载不同。生成时答案未知，只能逐步 decode；训练时整条 `ids` 已经在手，可以一次做带因果掩码的前向。假如 prompt 长 `P`，第一个回答 token 放在 `ids` 与 prompt 拼接后的位置 `P`（从 0 数起），它的 logprob 要从**位置 `P−1` 的 logits** 里取。prompt 虽然不进上面的损失，仍然是每个回答 token 的上下文。这里还假设采样和训练用相同的概率定义；如果采样侧经过 temperature 或 top-p，再拿原始 logits 的概率直接做比率，即使权重没更新，比率也可能偏离 1。
+
+一题多答时，同一批回答可以复用 prompt 的 KV cache；一旦换了模型权重，旧 KV 就不宜跨版本复用。切换成本还涉及参数布局：生成侧要给 KV cache 留显存，训练侧要存反向传播所需的激活、梯度和优化器状态，两边用的并行切分未必相同。[HybridFlow](https://arxiv.org/abs/2409.19256) 专门讨论了 actor 在训练和生成之间切换时的权重重分片。
+
+再往前走一步，把两种负载放到不同 GPU 上，生成和训练就能重叠。代价是引擎还在生成时，训练器也许已经更新了好几版参数。[AReaL](https://arxiv.org/html/2505.24298v1/) 为此限制样本能落后多少个版本，并调整旧轨迹的使用方式。从推理侧看，这也改变了吞吐的口径：同样是每秒多生成一批 token，要看其中多少属于有分数差异的题组，以及训练器收到时还愿不愿意用这一版轨迹。
+
+## 延伸阅读
+
+- [Sutton 与 Barto，*Reinforcement Learning: An Introduction*](https://mitpress.mit.edu/9780262039246/reinforcement-learning/)。第 6 章讲时序差分，第 13 章讲策略梯度，两章对照着读，critic 的作用会清楚很多。
+- [Andrej Karpathy，*Deep Reinforcement Learning: Pong from Pixels*](https://karpathy.github.io/2016/05/31/rl/)。用一局 Pong 的轨迹写出策略梯度代码，方便对着数组看每一步的回报怎么参与更新。
+- [Lilian Weng，*Policy Gradient Algorithms*](https://lilianweng.github.io/posts/2018-04-08-policy-gradient/)。把 REINFORCE、actor-critic 和 PPO 放在同一套记号下，适合查公式。
+- [Hugging Face，*The N Implementation Details of RLHF with PPO*](https://huggingface.co/blog/the_n_implementation_details_of_rlhf_with_ppo)。复现 OpenAI 早期 RLHF 代码的记录，写到了 padding、温度缩放和 logprob 的具体处理。
