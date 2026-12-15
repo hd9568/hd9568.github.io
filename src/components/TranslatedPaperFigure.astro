@@ -1,0 +1,19 @@
+---
+import type { ImageMetadata } from 'astro';
+interface Props { src: ImageMetadata; caption: string; labels?: string; narrow?: boolean; }
+const { src, caption, labels, narrow } = Astro.props;
+---
+<figure class:list={['translated-figure', { narrow }]}>
+  <a href={src.src} target="_blank" rel="noopener" aria-label={caption + '（放大原图）'}>
+    <img src={src.src} alt={caption} width={src.width} height={src.height} loading="lazy" />
+  </a>
+  <figcaption>{caption}{labels && <span>{labels}</span>}</figcaption>
+</figure>
+<style>
+  .translated-figure { margin: 1.5em 0; }
+  .translated-figure a { display: block; width: fit-content; max-width: 100%; margin: auto; cursor: zoom-in; }
+  .translated-figure img { display: block; max-width: 100%; height: auto; margin: 0 auto; }
+  .narrow img { width: 212px; }
+  figcaption { margin-top: .6em; font-size: .9em; line-height: 1.6; }
+  figcaption span { display: block; margin-top: .25em; color: var(--muted); font-size: .9em; }
+</style>

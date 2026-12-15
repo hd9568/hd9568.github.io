@@ -1,0 +1,445 @@
+---
+title: 'TransAct V2: Production System for Lifelong User SequenceModeling at Scale 论文精读'
+description: 'TransAct V2：面向大规模用户全生命周期序列建模的生产系统。RecSys 2026 发表版全文中译。'
+category: '论文阅读'
+pubDate: '2026-12-15T12:00:00+08:00'
+---
+
+import Eq from '../../components/Equation.astro';
+import Fig from '../../components/TranslatedPaperFigure.astro';
+import f1 from '../../assets/transact-v2-recsys/fig01.png';
+import f2 from '../../assets/transact-v2-recsys/fig02.png';
+import f3 from '../../assets/transact-v2-recsys/fig03.png';
+import f4 from '../../assets/transact-v2-recsys/fig04.png';
+import f5 from '../../assets/transact-v2-recsys/fig05.png';
+import f6 from '../../assets/transact-v2-recsys/fig06.png';
+import f7 from '../../assets/transact-v2-recsys/fig07.png';
+import f8 from '../../assets/transact-v2-recsys/fig08.png';
+import f9 from '../../assets/transact-v2-recsys/fig09.png';
+
+**TransAct V2：面向大规模用户全生命周期序列建模的生产系统**
+
+| 作者 | 单位 | 所在地 | 电子邮箱 |
+| --- | --- | --- | --- |
+| Xue Xia | Pinterest | 美国加利福尼亚州旧金山 | xxia@pinterest.com |
+| Saurabh Joshi | Pinterest | 美国加利福尼亚州旧金山 | sjoshi@pinterest.com |
+| Kousik Rajesh | Pinterest | 美国加利福尼亚州旧金山 | krajesh@pinterest.com |
+| Kangnan Li | Pinterest | 美国旧金山 | kangnanli@pinterest.com |
+| Yangyi Lu | Pinterest | 美国旧金山 | Yangyilu@pinterest.com |
+| Nikil Pancha<sup>∗</sup> | Open AI | 美国加利福尼亚州旧金山 | npancha@pinterest.com |
+| Dhruvil Badani | Pinterest | 美国旧金山 | dbadani@pinterest.com |
+| Jiajing Xu | Pinterest | 美国加利福尼亚州旧金山 | jiajing@pinterest.com |
+| Pong Eksombatchai | Pinterest | 美国加利福尼亚州旧金山 | pong@pinterest.com |
+
+<sup>∗</sup> 此项工作在 Pinterest 完成。
+
+## 摘要
+
+在点击率（CTR）预测中，对用户全生命周期行为序列建模面临三项生产难题。第一是**计算复杂度**：序列从数百次行为延长到数万次时，Transformer 的计算开销随序列长度呈平方增长。第二是**基础设施开销**：存储与网络成本随序列长度和每个请求的候选数增长。第三是**训练监督信号弱**：序列编码器离 CTR 预测头较远。我们提出 TransAct V2，这是部署于 Pinterest、服务超过 6.3 亿用户的生产排序模型。它通过三项设计解决上述问题：（1）采用训练与服务双路径架构，结合请求级去重和 int8 量化，将日志记录成本降至基线的 1%；（2）将融合的 Triton 内核与页锁定内存管理结合，使 p99 延迟降至基线的 1/250；（3）引入下一行为损失，在 CTR 框架内为序列建模提供直接监督。上线后，TransAct V2 显著提高了用户互动量和推荐多样性。为便于业界采用，我们开源了服务优化的实现，并给出了完整的消融实验。对于构建大规模序列推荐系统的工程人员，这项工作提供了一套可复现的方案。
+
+**CCS 概念：** 信息系统 → Web 搜索与信息发现；内容排序；个性化。
+
+**关键词：** 个性化、推荐系统、序列推荐、用户兴趣建模。
+
+**ACM 引用格式：** Xue Xia、Saurabh Joshi、Kousik Rajesh、Kangnan Li、Yangyi Lu、Nikil Pancha、Dhruvil Badani、Jiajing Xu、Pong Eksombatchai。2026。TransAct V2：面向大规模用户全生命周期序列建模的生产系统。载于《第 20 届 ACM 推荐系统会议论文集》（RecSys ’26），2026 年 9 月 27 日至 10 月 2 日，美国明尼苏达州明尼阿波利斯。ACM，美国纽约州纽约市，10 页。[DOI：10.1145/3773078.3831868](https://doi.org/10.1145/3773078.3831868)。
+
+原作采用[知识共享署名 4.0 国际许可协议（CC BY 4.0）](https://creativecommons.org/licenses/by/4.0/)授权。RecSys ’26，美国明尼苏达州明尼阿波利斯。© 2026，版权所有者为原作权利人／作者。ACM ISBN 979-8-4007-2284-4/26/09。[发表版](https://doi.org/10.1145/3773078.3831868)，第 1576–1585 页。本文为中文译本。
+
+## 1 引言
+
+Pinterest 的首页信息流（Homefeed）是超过 6.3 亿月活跃用户获取灵感的主要渠道 [16]，它从数十亿条 Pin 中推荐相关内容。推荐系统分为召回、排序和混排三个阶段。用户访问首页时，召回阶段先根据用户兴趣、画板等因素，从数十亿条 Pin 中选出数千条相关 Pin。排序阶段将任务表述为点击率预测，根据预测的个性化相关程度对这些 Pin 排序。最后，系统按业务要求混排已排序的 Pin（图 1）。
+
+<Fig src={f1} narrow caption="图 1　Pinterest 首页信息流页面" labels="页面标签：为你推荐、度假穿搭、发型灵感。" />
+
+用户行为历史是 CTR 模型的重要信号，但将其扩展到全生命周期序列（O(10⁴)）会遇到三个基本问题。第一，**存储和网络成本**。记录和传输全生命周期序列，每个用户的开销为 O(L)，每个排序请求的开销为 O(N·L)，其中 N 为候选数，L 为序列长度。对于互联网规模的系统，这一成本难以承受。第二，**服务延迟**。每个请求都要在完整历史上执行与候选项有关的运算（如最近邻搜索），且必须满足生产环境的延迟预算。第三，**序列编码器获得的监督信号较弱**。序列模块位于模型前部，离预测头很远；CTR 损失的梯度传到编码器时，信号已经减弱。
+
+这些约束使以往的生产系统不得不将序列截断到最近的 O(10²) 次行为 [15, 26]，丢失了有助于提升多样性、唤回用户沉寂兴趣的长期行为模式。现有全生命周期序列方法或者在离线压缩时不考虑待排序的候选项 [3, 19]，或者依赖成本高昂的离线推理与缓存。尚无一种方法同时解决这三个问题。
+
+我们提出 TransAct V2，一套同时处理上述三个问题的生产模型与服务系统。针对前两个问题，我们设计了双路径架构：训练时只记录预计算的最近邻特征，使日志记录成本降至完整序列基线的 1%；服务时取出完整序列，在设备端针对候选项做最近邻搜索。我们采用四项 GPU 层面的优化：请求级去重、融合反量化、可完全在 SRAM 内执行的融合 Triton 内核，以及页锁定内存池。与朴素的 PyTorch 基线相比，端到端延迟降至 1/250。针对第三个问题，我们提出下一行为损失（Next Action Loss，NAL），通过使用曝光负采样的辅助预测任务，直接监督 Transformer 编码器。
+
+TransAct V2 已承载 Pinterest 首页信息流的生产流量。在线 A/B 测试中，转存量提高 6.35%，隐藏量（反映不相关的推荐）减少 12.80%，曝光多样性提高 0.45%，用户在应用内的停留时间增加 1.41%。大量离线实验也验证了 TransAct V2 的有效性。本文的预印本见 arXiv [27]。
+
+本文的主要贡献如下：
+
+- 我们开发了一套生产服务系统，能够实时处理长度为 O(10⁴) 的全生命周期用户序列，并针对候选项进行筛选。我们详细介绍四项 GPU 优化，对各组件分别做消融实验。日志记录成本为基线的 1%，延迟降至基线的 1/250。实现已开源。<sup>1</sup>
+- 我们提出 TransAct V2 模型架构，以候选项为锚点进行最近邻检索，通过共享的 Transformer 编码器结合实时行为序列与全生命周期行为序列，同时提高用户互动量和推荐多样性。
+- 我们提出采用曝光负采样的下一行为损失，直接监督序列编码器，使预测精度高于单独使用 CTR 损失时的水平。
+
+<sup>1</sup> 代码见 [pinterest/atg-research：transformer_user_action](https://github.com/pinterest/atg-research/tree/main/transformer_user_action)。
+
+## 2 相关工作
+
+**序列推荐。** 序列推荐模型通过分析用户过去的行为来刻画兴趣，主要分为两类。一类直接预测用户序列中的下一个物品，另一类在 CTR 框架内对用户序列建模。基于 Transformer 的架构通过自注意力对物品间的依赖关系建模 [11, 14, 20]，改变了序列推荐的方法。这些架构识别行为模式的效果很好，通常用于预训练用户表征，再用于物品排序等下游任务，很少直接面向 CTR 预测做端到端学习。在工业应用中，推荐系统通常在排序阶段使用 CTR 预测模型。近年来，已有研究将序列 Transformer 编码器纳入 CTR 模型，用来处理用户行为序列 [2, 3, 8, 15, 17, 19, 26, 28]。SIM [15]、UBR4CTR [17]、TransAct [26] 和 TWIN [3] 等两阶段方法先检索相关物品，再做自注意力计算。不过，这些方法要么限制序列长度，难以充分利用长期历史，要么依赖开销较大的离线推理与缓存。TWIN v2 [19] 尝试通过离线聚类压缩用户全生命周期的行为历史，以解决其中一部分困难。压缩过程中可能丢失关键信息，削弱序列的表达能力。此外，与直接预测下一行为的那类模型相比，这些面向 CTR 的 Transformer 缺少直接预测下一行为的能力。
+
+**序列模型的高效在线服务。** 推荐系统通常要求高吞吐和严格的延迟上限。每个请求都要用序列模型为数千个候选项排序，实时处理长行为序列因而很困难。许多工作采用离线序列压缩，例如 TWIN v2 [19] 和 Trinity [30] 的聚类方法，以避开实时处理长序列的开销。离线压缩与待排序的候选项无关，得到的结果未必最优。使用实时用户序列可以对序列与候选项之间的交互建模，为排序提供更丰富的信息。TWIN [3] 使用独立模型执行压缩，因此需要实时更新模型。SIM [15] 通过用户行为树（UBT）支持快速在线查找，提高了服务阶段的检索效率，但也在离线训练时引入了可观的资源开销。近期还有工作采用 HSTU [32] 等生成式架构，这类架构通常需要万亿级参数才能取得良好效果。生成式推荐模型（GR）的计算成本也高于常规 CTR 模型。考虑到工业规模应用常见的延迟和成本约束，我们把重点放在更适合这些约束的 CTR 预测上。
+
+## 3 方法
+
+第 3.1 节先介绍排序模型的架构，随后讨论全生命周期序列建模与下一行为损失，第 3.4 节介绍 TransAct V2 的在线服务与日志系统。
+
+### 3.1 排序模型
+
+Pinterest 首页信息流的排序模型采用逐样本（point-wise）多任务学习（MTL）架构。如图 2 所示，模型输入包括上下文、创作者、物品和用户特征，输出为用户发生互动的概率。与现有 CTR 模型 [3, 10, 15, 26, 28] 类似，我们采用标准的 Wide & Deep 架构 [5]，先对包括用户序列在内的各类特征编码，再经过特征交互层 [12] 和多层感知机（MLP），得到各预测头的分数。
+
+<Fig src={f2} caption="图 2　排序模型架构" labels="图中：创作者、用户、上下文和 Pin 信号经嵌入层形成表征；LL、RT 和曝光序列分别经过最近邻搜索。上方为特征交叉层、全连接层、各预测头及损失。" />
+
+每个训练样本记为 <Eq inline tex={String.raw`(\boldsymbol{x},\boldsymbol{y})`} />。其中 <Eq inline tex={String.raw`\boldsymbol{x}`} /> 为输入特征集合，<Eq inline tex={String.raw`\boldsymbol{y}\in\{0,1\}^{|\boldsymbol{H}|}`} /> 为行为预测头集合 H 对应的标签向量，每个元素都是相应行为头的标签。排序模型的主要损失是用于优化多标签分类任务的加权交叉熵。多头预测损失定义为：
+
+<Eq tex={String.raw`\mathcal L_{\mathrm{CE}}=\sum_{h\in H}\left\{-w_h\left[y_h\log f(\boldsymbol{x})_h+(1-y_h)\log(1-f(\boldsymbol{x})_h)\right]\right\}.\tag{1}`} />
+
+其中，<Eq inline tex={String.raw`f(\boldsymbol{x})\in(0,1)^H`} /> 是预测概率，<Eq inline tex={String.raw`f(\boldsymbol{x})_h`} /> 是第 h 个预测头的输出概率。除多头预测外，我们还引入下一行为预测作为辅助任务，最小化下一行为损失（NAL），详见第 3.3 节。
+
+### 3.2 TransAct V2：用于用户全生命周期行为序列的 Transformer
+
+TransAct V2 是一个基于 Transformer 的模型，将实时用户行为序列和全生命周期用户行为序列一并纳入 CTR 预测，以提高用户互动量和推荐多样性。实时序列通常反映用户的短期行为，侧重于最近的兴趣。这样做有利于即时相关性，却容易忽略更早的兴趣，使推荐范围变窄、多样性下降。这一倾向可能产生回音室效应 [7, 23]：用户反复看到相似内容，难以发现新的兴趣。这会影响用户留存，损害长期使用体验 [25]。引入全生命周期序列后，模型可以兼顾用户当前的偏好与历史行为模式，让用户与更多种类的内容产生互动。这既提高了内容多样性，也有助于用户持续参与。
+
+<Fig src={f3} caption="图 3　TransAct V2 架构" labels="图中：最近邻搜索（NN）、嵌入后相加、Transformer 编码器、线性层、最大池化、输出。" />
+
+#### 3.2.1 全生命周期用户序列特征
+
+构造 TransAct V2 的全生命周期（LL）用户序列 <Eq inline tex={String.raw`S_{LL}`} /> 时，我们以年为单位，采集较长时期内有实际意义的用户互动。序列包括转存（repin）<sup>2</sup>、点击、隐藏等显式行为，单纯的曝光不计入，以保证数据与用户兴趣相关。我们统计用户过去两年的行为历史长度，按访问频率加权，取第 90 百分位数作为 LL 序列的最大长度。加权很重要：它能反映访问最频繁的用户的行为，而这些用户对互动量和收入贡献很大。
+
+每个 LL 序列 token 有四个特征：行为时间戳、行为类型（同一条 Pin 上有多种互动时使用多热向量）、行为发生的场景（如首页信息流、搜索），以及 32 维 PinSage 嵌入 [31]。PinSage 的基础是物品的图表征；它利用丰富的视觉和文本内容特征，使新物品（冷启动物品）也能获得稳定的表征。预训练 Pin 嵌入的细节见文献 [1, 31]。
+
+用户多次与同一条 Pin 互动时，可以用多热向量表示行为类型。例如，用户可能先点开 Pin 查看大图，随后又将其转存。实时序列 <Eq inline tex={String.raw`S_{RT}`} /> 和曝光序列 <Eq inline tex={String.raw`S_{\mathrm{imp}}`} /> 使用相同的特征。
+
+在这些特征中，PinSage 嵌入占用的数据量最大。为降低存储和处理开销，我们采用仿射量化，将原始的 32 维 fp16 PinSage 嵌入转换为 32 维 int8 向量，大小减半：
+
+<Eq tex={String.raw`q=\operatorname{clamp}\!\left(\frac{e}{0.65}\times127,-127,127\right)\longrightarrow\mathrm{int8}.`} />
+
+缩放因子 0.65 用于对输入分布做归一化，以保证精度并尽量减少信息损失。
+
+<sup>2</sup> “Repin”和“save”都指在 Pinterest 上将一条 Pin 保存到画板。
+
+#### 3.2.2 全生命周期用户序列建模
+
+**表 1　符号说明**
+
+| 符号 | 含义 |
+| --- | --- |
+| <Eq inline tex={String.raw`\boldsymbol{S}_{LL},\boldsymbol{S}_{RT},\boldsymbol{S}_{\mathrm{imp}}`} /> | 用户的全生命周期序列、实时序列和曝光序列 |
+| <Eq inline tex={String.raw`\boldsymbol S_{RT}[:r]`} /> | 实时序列中最近的 r 个 token |
+| <Eq inline tex={String.raw`\boldsymbol S_{\mathrm{all}}`} /> | 将所有来源的序列拼接后得到的序列 |
+| <Eq inline tex={String.raw`\mathbf E_{\mathrm{act}},\mathbf E_{\mathrm{surf}}`} /> | 用户行为、行为场景的嵌入矩阵 |
+| <Eq inline tex={String.raw`\mathbf E_{\mathrm{PinSage}}(\boldsymbol S)`} /> | 序列 S 的 PinSage 嵌入矩阵 |
+| <Eq inline tex={String.raw`\mathbf E_{\mathrm{pos}}`} /> | 位置编码矩阵 |
+| <Eq inline tex={String.raw`e_c`} /> | 候选 Pin 的 PinSage 嵌入 |
+| <Eq inline tex={String.raw`u(t)`} /> | 时刻 t 的用户嵌入 |
+| <Eq inline tex={String.raw`p_u(t)`} /> | 时刻 t 的正样本 PinSage 嵌入 |
+| <Eq inline tex={String.raw`n_u`} /> | 用户 u 的负样本 |
+
+**最近邻搜索。** 如图 3 所示，我们用同一个 Transformer 编码器处理实时序列和全生命周期序列。与 TransAct [26] 类似，我们以候选物品 c 为锚点，分别在全生命周期序列、实时序列和曝光序列上做最近邻（NN）搜索。此外，无论最近的行为与候选物品有多相似，始终保留实时序列中最新的 r 次行为，使模型能用到用户最新的动作。将三个序列检索到的子序列与这 r 次行为拼接：
+
+<Eq tex={String.raw`\boldsymbol S_{\mathrm{all}}=\mathrm{NN}(\boldsymbol S_{LL},c)\oplus\boldsymbol S_{RT}[:r]\oplus\mathrm{NN}(\boldsymbol S_{RT}[r:],c)\oplus\mathrm{NN}(\boldsymbol S_{\mathrm{imp}},c).\tag{2}`} />
+
+计算 NN(S, c) 时，先取候选物品的 PinSage 嵌入 <Eq inline tex={String.raw`\mathbf e_c`} /> 与序列 S 的 PinSage 嵌入矩阵的点积，再选出相似度最高的 K 个元素：
+
+<Eq tex={String.raw`\mathrm{NN}(\boldsymbol S,c)=\{\boldsymbol S_i\mid i\in\operatorname{argsort}(\mathbf E_{\mathrm{PinSage}}(\boldsymbol S)\cdot\mathbf e_c)[-K:]\}.\tag{3}`} />
+
+LL 序列的长度为 O(10⁴)，RT 和曝光序列则短得多，均为 O(10²)。最终序列的长度限制在数百个元素，即 O(10²)，因此 Transformer 编码器的计算开销可控。
+
+如果不做最近邻筛选，直接处理完整序列的内存与延迟开销难以承受。通过学习权重来筛选 token 又会使系统设计更复杂，降低灵活性。最近邻搜索兼顾效率和实现的便利。
+
+**特征编码。** 为纳入每个 token 的元数据（行为类型、场景），我们用可训练的嵌入表将其投影为低维向量。行为类型序列映射成嵌入矩阵 <Eq inline tex={String.raw`\mathbf E_{\mathrm{act}}\in\mathbb R^{|S|\times d_{\mathrm{act}}}`} />，其中 <Eq inline tex={String.raw`d_{\mathrm{act}}`} /> 为行为类型嵌入的维度。场景特征同样映射为 <Eq inline tex={String.raw`\mathbf E_{\mathrm{surf}}\in\mathbb R^{|S|\times d_{\mathrm{surf}}}`} />。位置编码采用可学习参数 <Eq inline tex={String.raw`\mathbf E_{\mathrm{pos}}\in\mathbb R^{|S|\times d_{\mathrm{pos}}}`} />，使模型能自行学习序列内的位置信息。对拼接序列中的每个 token，我们都拼上候选 Pin 的 PinSage 嵌入 <Eq inline tex={String.raw`\mathbf e_c`} />，实现早期融合 [26]。为使各分量可以相加，设 <Eq inline tex={String.raw`d=d_{\mathrm{act}}=d_{\mathrm{surf}}=d_{\mathrm{pos}}=2d_{\mathrm{PinSage}}`} />。将上述分量相加，得到编码后的用户行为序列：
+
+<Eq tex={String.raw`\boldsymbol F=\operatorname{CONCAT}(\mathbf E_{\mathrm{PinSage}}(\boldsymbol S_{\mathrm{all}}),\mathbf e_c)+\mathbf E_{\mathrm{act}}+\mathbf E_{\mathrm{surf}}+\mathbf E_{\mathrm{pos}}\in\mathbb R^{|S|\times d}.\tag{4}`} />
+
+**Transformer 编码器。** 我们用两层 Transformer 编码器处理 F，每层只有一个注意力头。模型维度为 64，各层前馈网络的维度为 32。编码器使用因果掩码。超参数的选择详见第 4.4.1 节。编码器的输出 <Eq inline tex={String.raw`\boldsymbol U=(u(0):u(|S|-1))\in\mathbb R^{|S|\times 2d}`} /> 用于两个下游任务。第一个是多头预测。如图 3 所示，在 U 上应用线性层和最大池化层，将所得输出送入图 2 的特征交叉层，进行多头预测。第二个任务是下一节讨论的下一行为预测。
+
+### 3.3 下一行为损失
+
+前面介绍了模型如何汇总用户的行为历史。为充分利用这些序列信息，我们单独设计了下一行为预测任务，训练 Transformer 预测用户接下来的行为。用户表征学习已经用到了下一行为预测，如 PinnerFormer [14]。我们的创新在于将下一行为损失直接引入端到端 CTR 模型，使其能够在工业规模下与 CTR 任务联合优化。实验表明，结合这一辅助任务与多头预测可以提高排序性能。
+
+具体而言，给定某个用户实时序列中的最近行为，我们使用 Transformer 处理后在时刻 t 的用户嵌入，预测用户与第 t+1 条 Pin 的互动为正还是为负。预测损失采用对比损失的形式。对用户 u，记 Transformer 输出 U 的第 t 列为 u(t)；使用因果掩码时，也可以将它看作用户 u 在时刻 t 的嵌入。记 <Eq inline tex={String.raw`p_u(t+1)`} /> 为 t+1 时刻正样本的 PinSage 嵌入 [31]，<Eq inline tex={String.raw`n_u`} /> 为用户 u 的负样本。后文将讨论正负样本的具体选取方式。下一行为损失记作 <Eq inline tex={String.raw`\mathcal L_{\mathrm{NAL}}`} />，采用采样 softmax（SSM）损失。SSM 是对比学习中的常用方法，Pinterest 已将其用于推荐系统的用户表征学习 [14]。
+
+<Eq tex={String.raw`\mathcal L(u(t),p(t+1))=-\log\!\left(\frac{e^{\langle u(t),p_u(t+1)\rangle}}{e^{\langle u(t),p_u(t+1)\rangle}+\sum_{n_u}e^{\langle u(t),n_u\rangle}}\right),\tag{5}`} />
+
+<Eq tex={String.raw`\mathcal L_{\mathrm{NAL}}=\sum_u\sum_t\mathcal L(u(t),p_u(t+1)).\tag{6}`} />
+
+其中 N 是负样本数量，<Eq inline tex={String.raw`\langle\cdot,\cdot\rangle`} /> 表示向量内积。训练时，将下一行为损失加权后与多头交叉熵损失相加：
+
+<Eq tex={String.raw`\mathcal L=\mathcal L_{\mathrm{CE}}+w_{\mathrm{NAL}}*\mathcal L_{\mathrm{NAL}}.\tag{7}`} />
+
+### 3.4 在线服务与日志系统设计
+
+CTR 模型使用 LL 序列的主要困难之一，是序列增长造成的高昂服务与存储成本。令 L 为 LL 序列长度，N 为每个排序请求的平均物品数，则：
+
+- 对应特征的存储成本为 O(L)。
+- 网络传输成本为 O(NL)。
+
+本文中 L 的量级为 O(10⁴)，对模型服务和网络效率都是很大的挑战。如果不做优化，在线处理 LL 序列的成本将难以承受，效率也很低。针对服务延迟与存储瓶颈，我们为超长用户序列模型设计了一条新的机器学习数据流水线，如图 4 所示。
+
+<Fig src={f4} caption="图 4　在线服务系统示意图" labels="图中：日志请求、日志集群、最近邻搜索、最近邻特征、训练数据；物品特征、LL 用户序列特征、其他用户特征；打分请求、GPU 集群、在线服务、模型与训练。" />
+
+#### 3.4.1 数据流水线
+
+在常规排序系统中，模型使用的所有特征通常先在服务时缓存，再写入日志，成为训练数据。LL 序列特征体积过大，难以高效缓存和传输。为降低由此产生的网络与存储成本，我们在数据流水线中采用最近邻特征记录策略（图 4）。系统执行式（3）所述的最近邻搜索，只将相关的最近邻特征写入训练数据，无需传输和存储长度为 L 的完整序列。这样，数据存储复杂度从 O(L) 降至 O(K)，其中 K 是最近邻的数量，且 K ≪ L，显著减少了资源占用。
+
+训练和在线服务采用不同的数据处理路径，分别针对两种场景优化。训练时，模型从日志读取预计算好的最近邻特征，数据加载开销大幅下降；这些特征直接送入 Transformer 编码器。在线服务时，系统收到排序请求后，先取出目标用户的完整 LL 序列。用户特征和 N 个候选物品送去推理时，将 LL 序列特征向所有物品广播，再在设备端进行最近邻搜索，提取与各候选物品相关的最近邻特征。最后，将这些特征输入 Transformer 编码器完成推理。该设计兼顾存储效率、计算成本以及训练与服务的一致性，能够扩展到生产环境。
+
+- **存储效率。** 日志只记录最近邻特征，省下了完整序列占用的存储和带宽。
+- **训练与服务对齐。** 两侧的特征处理路径不同，得到的最近邻特征表示保持一致。
+- **推理的可扩展性。** 在设备端实时搜索最近邻，使工业部署能够扩展规模，同时保持较低的预测延迟。
+
+#### 3.4.2 在线服务优化
+
+为使高 QPS 系统能以可承受的成本实时处理 LL 用户序列，我们同时优化推理服务器和模型，以降低延迟。
+
+如 TransAct [26] 所述，Pinterest 的推荐模型使用自研 C++ 推理引擎和 CUDA Graph [13]，以降低 CUDA 内核的启动开销。系统将请求动态合并为小批次，在 CPU 的可分页内存中准备好数据，复制到预分配的页锁定内存缓冲区（每个 CUDA Graph 实例各有一个），最后从该缓冲区复制到 GPU 的固定内存地址，执行模型前向计算。
+
+OpenAI 的 Triton 框架 [21, 22] 近年来成为编写自定义内核、提高模型效率的有力工具，已广泛用于大语言模型训练和推荐系统 [9, 24, 29]。Triton 可以更细致地控制张量分块和 GPU L2 缓存（共享内存或 SRAM），便于灵活安排缓存并执行原地融合运算。我们使用 Triton 编写自定义 Transformer 内核以优化模型服务。此外，处理大小为 O(NL) 的张量时，CPU 到 GPU 以及 GPU 内部都可能产生大量数据搬运。将开销较大的计算融合进自定义内核，可以减少内核调用和中间数据传输，提高整体服务效率。
+
+**请求级去重。** 在典型的排序系统中，一个推理请求要为同一用户的 N 个物品排序。用户序列等请求级特征会先在 CPU 上复制（广播）给每个物品，再传至 GPU 推理。LL 序列特征占整体特征大小的很大一部分。我们引入了一种新的稀疏张量格式，存储去重后的请求级特征及其偏移量，省去对这些序列特征的广播。如图 5 所示，这种格式携带必要的全部元数据，模型无需广播即可处理请求级序列。我们还编写了自定义 Triton 内核，直接对去重后的请求执行最近邻搜索（式（3）），在 GPU 上同样无需广播请求级序列特征。该优化将序列特征通过 PCIe 传输的数据量降至原来的 1/8。
+
+**融合序列反量化。** 如第 3.2 节所述，PinSage 序列特征以量化后的 int8 格式存储。在最近邻搜索之前，必须将张量反量化为 float16 并归一化。PyTorch 中的 L2 归一化通常需要分别启动四个内核，依次执行平方、求和、限幅和除法。每个内核都要处理这份大张量，在高 QPS 下，这些操作可能成为性能瓶颈。我们的实现将这些操作与最近邻搜索融合为一个内核，相比原生 PyTorch 实现，模型延迟下降了 20%。
+
+**单内核统一 Transformer（SKUT）。** 利用模型维度小（<Eq inline tex={String.raw`d_{\mathrm{model}}=64`} />）的特点，我们开发了一种融合 Transformer，前向速度达到 PyTorch 的 6.6 倍。整个 Transformer 在一个自定义 Triton 内核中执行。延迟收益主要来自 Q、K、V 序列张量只在分块注意力计算过程中按需生成。紧接着融合执行前馈计算与层归一化，直接生成最终的输出块。
+
+推理服务器使用 NVIDIA A10G GPU（8 MB 共享内存）处理 Transformer 输入。由于维度小，Transformer 的全部权重，包括形状为 (64, 64) 的三个投影张量 Q、K、V，以及形状为 (64, 32) 的前馈网络权重 <Eq inline tex={String.raw`W_1,W_2^{T}`} />，连同输入张量可以一起放进 6 MB 共享内存。因此，QKV 投影、Flash Attention、层归一化和前馈网络都可以融合在一起，直接在 SRAM 上完成，从而显著减少 GPU 数据搬运开销和内核调用。
+
+**页锁定内存池（Pinned Memory Arena）。** 内存池是一块线程局部、连续且预先分配的内存，可以在后续推理请求中重置并复用。提前分配后，推理过程中无需临时为张量分配内存。每个大小为 128 的小批次会产生 64 MB 的数据，带来两处复制瓶颈：一处是从可分页内存复制到页锁定内存，另一处是从 CPU 页锁定内存复制到 GPU。请求级去重已有效缓解后一处瓶颈。为抵消引入这一新特征所增加的内存锁页成本，我们实现了页锁定内存池。内存池直接使用页锁定内存，并在其中将样本整理为小批次。这样完全消除了从可分页内存到页锁定内存的复制，最终实验配置下的推理速度最多提高了 35%。
+
+<Fig src={f5} caption="图 5　服务端优化以及用于请求级去重的自定义稀疏张量实现" labels="图中：推理服务器（CPU）对请求级特征去重，并在页锁定内存池中重建请求；经 PCIe 复制到 GPU 内存后，Triton 内核执行融合反量化和无广播最近邻搜索。每个请求含用户 LL 序列和物品特征。" />
+
+## 4 实验
+
+我们在 Pinterest 的内部训练数据上比较了 TransAct V2 与基线模型，并给出充分的离线实验和在线 A/B 测试结果。
+
+### 4.1 实验设置
+
+#### 4.1.1 数据集
+
+离线训练集来自 Pinterest 首页信息流上两周的用户活动，采集后进行了下采样。训练数据共有 69 亿个训练样本，涉及 1.82 亿用户和 3.5 亿条 Pin。模型使用随机初始化的权重从头训练。评估集采集于训练数据最后一天的 7 天之后。
+
+本文的所有实验都使用 Pinterest 数据集。实验需要全生命周期行为序列、实时行为序列、曝光序列，以及物品嵌入、行为类型、场景类型等元数据特征。据我们所知，公开的 CTR 预测数据集缺少这些特征，但在工业推荐系统中很容易复现这些特征。
+
+### 4.2 离线实验
+
+#### 4.2.1 指标
+
+我们用 HIT@3 评估模型。一次同时推荐给用户的一组 Pin 称为一个推荐块（chunk），记作 <Eq inline tex={String.raw`\boldsymbol c=[p_1,p_2,\ldots,p_n]`} />。排序模型的每个评估样本包含用户标识 u、Pin 标识 p 和推荐块标识 c。评估时按 (u, c) 对输出分组，将同一次排序请求的结果放在一起。在每组内，按最终排序分数 <Eq inline tex={String.raw`\mathcal S`} /> 对 Pin 排序。该分数是排序模型各预测头输出 f(x) 的线性组合：
+
+<Eq tex={String.raw`\mathcal S=\sum_{h\in\mathcal H}w_h f(\boldsymbol{x})_h.`} />
+
+其中 <Eq inline tex={String.raw`\mathcal H`} /> 为模型预测头集合，<Eq inline tex={String.raw`w_h`} /> 为对应输出的权重。取每个推荐块的前 K 条 Pin，计算 HIT@K，记作 <Eq inline tex={String.raw`\gamma_{c,h}`} />，即前 K 条中预测头 h 的标签为 1 的 Pin 数。例如，若推荐块 <Eq inline tex={String.raw`\boldsymbol c=[p_1,p_2,p_3,\ldots,p_n]`} /> 已按分数排好序，用户转存了第 1 和第 4 条 Pin，则 K = 3 时，转存对应的 <Eq inline tex={String.raw`\gamma_{c,\mathrm{repin}}=1`} />。对全部用户 U 及每个用户对应的推荐块集合 <Eq inline tex={String.raw`C_u`} /> 汇总，预测头 h 的 HIT@3 为：
+
+<Eq tex={String.raw`\mathrm{HIT@3}/h=\frac{\sum_{u\in U}\sum_{c\in C_u}\gamma_{c,h}}{|U|}.`} />
+
+对转存、点击等正向互动，HIT@K 越高越好。对隐藏等负向互动，HIT@K/hide 越低越好。
+
+#### 4.2.2 结果
+
+我们将所提方法与利用用户序列特征的已有 CTR 模型进行比较。首先采用不使用用户序列特征的 Wide & Deep 模型 [5] 作为对照，再比较侧重实时序列建模的 BST [4] 和 TransAct [26]。TWIN [3] 依赖计算成本较高的离线推理系统，因此未纳入比较。BERT4Rec [20] 等模型的任务定义与本文不同，也未作直接比较。
+
+**表 2　现有方法与本文方法的离线评估（∗ 表示统计上不显著）**
+
+| 方法 | HIT@3/转存 | HIT@3/隐藏 |
+| --- | ---: | ---: |
+| BST（RT 序列）[4] | +6.04% | −0.49%∗ |
+| TransAct（RT 序列）[26] | +7.74% | −6.86% |
+| TransAct（RT 序列）+ 批内负采样 NAL | +8.41% | −8.63% |
+| TransAct（RT 序列）+ 曝光负采样 NAL | +8.92% | −9.08% |
+| TransAct V2（RT 序列 + LL 序列 + 曝光负采样 NAL） | **+13.31%** | **−11.25%** |
+
+如表 2 所示，同时使用 RT、LL 序列和曝光负采样 NAL 的 TransAct V2 优于所有对比方法。HIT@3/转存提高了 13.31%，HIT@3/隐藏下降了 11.25%，表明模型能够增加正向互动并减少负向互动。全生命周期序列提供了更丰富的历史上下文，是这些改进的重要来源。分析表明，转存指标的提升主要来自 LL 序列；它能捕捉用户在长期互动过程中积累的细微偏好。与此同时，使用用户看过但未互动的 Pin 计算曝光负采样 NAL，对减少隐藏尤其关键。聚焦于已经明确展示、随后被用户略过的物品，使模型能够更贴近实际地判断用户对什么不感兴趣，从而更细致地校准排序系统。
+
+实验验证了将全生命周期用户序列与曝光负采样结合，可以使推荐质量的各项指标获得显著且均衡的改善。
+
+### 4.3 在线实验
+
+在线实验部署了离线实验中的模型。每组服务首页信息流访客的 1.5%（每组超过 500 万用户），实验持续 3 周。为保障用户体验，我们采用表 2 中使用实时序列的 TransAct 作为强基线。
+
+#### 4.3.1 指标
+
+主要指标包括首页转存量（越高越好）和首页隐藏量（越低越好；隐藏反映推荐不相关、用户体验较差）。我们还考察曝光多样性（越高越好，表示用户接触到的内容范围更广）。
+
+#### 4.3.2 在线结果
+
+**表 3　以 TransAct 为基线的在线评估指标（∗ 表示统计上不显著）**
+
+| 在线指标 | TransAct V2 |
+| --- | ---: |
+| 首页转存量 | +6.35% |
+| 首页隐藏量 | −12.80% |
+| 曝光多样性 | +0.45% |
+| 应用内停留时间 | +1.41% |
+
+注：转存量提高 1% 即被视为相当可观的收益。
+
+表 3 给出了模型的在线表现。加入曝光负采样 NAL 的 TransAct V2 取得了最佳的综合效果。首页转存量显著提高 6.35%，表明模型向用户推荐的内容具有较高相关性。首页隐藏量减少 12.80%，进一步表明模型能够选出更符合用户意愿的内容。模型也提高了曝光多样性，使用户接触到更多种类的内容，丰富了浏览体验。
+
+### 4.4 消融实验
+
+我们先评估 Transformer 编码器与 NAL 的设计选择，再考察各项服务优化。
+
+#### 4.4.1 Transformer 超参数
+
+我们对 Transformer 的超参数进行了充分调优，重点考察前馈网络维度和输入序列长度 <Eq inline tex={String.raw`|S_{\mathrm{all}}|`} />。改变从 LL 序列中选取的最近邻数量，即可调整输入序列长度。主要目标是找到最优配置，同时兼顾转存指标与推理成本、延迟。综合评估得到的最优配置为：序列长度 192、2 层、前馈网络维度 32。这一配置在保持较好转存指标的同时，推理延迟也较低。图 6 表明，增大序列长度和前馈网络维度可以改善 HIT@3/转存，但推理延迟也显著增加。
+
+<Fig src={f6} caption="图 6　不同 Transformer 超参数设置下模型效果与推理延迟的权衡" labels="横轴：HIT@3/转存的变化（%）；纵轴：SKUT 延迟（ms）。颜色区分序列长度 96、192、384、512，形状区分前馈网络维度 32、64、128；箭头标出 TransAct V2。" />
+
+#### 4.4.2 下一行为损失消融实验
+
+**表 4　NAL 负样本选取方式的离线评估**
+
+| 负样本选取方式 | HIT@3/转存 | HIT@3/隐藏 |
+| --- | ---: | ---: |
+| 批内负采样 | +0.63% | −1.90% |
+| 曝光负采样 | +1.10% | −2.39% |
+
+我们对 NAL 的设计选择做了消融实验。表 4 显示，曝光负采样显著优于批内采样。曝光数据给出的负样本更强，也更难区分，有助于提高模型的泛化能力；尤其是提高了对负向结果的预测精度，从而减少隐藏。通过训练 Transformer 识别并利用更细微的负反馈，模型能够更全面地刻画用户偏好。附录给出了其他 NAL 消融实验。
+
+#### 4.4.3 在线服务优化消融实验
+
+**单内核统一 Transformer。** 我们测量序列长度为 64 至 2048 时的前向延迟，评估 SKUT 的性能。以 PyTorch 的内存高效实现 [18] 为基线，在生产设置（批大小 256、序列长度 192）下，SKUT 的延迟降低了 85.09%，GPU 显存占用减少了 13.24%。表 5 给出了不同序列长度下 SKUT 相对基线的优势。改变批大小时，SKUT 也优于基线（详见附录 B）。这些收益主要来自避免将 Q、K、V 张量物化。内核针对生产环境的输入形状做过调优，因此序列长度为 192 时延迟降幅最大。对更长的序列，SKUT 相比 PyTorch 实现仍有延迟优势。FlashAttention-2 [6] 不支持 NAL 和填充 token 所需的自定义掩码，因此这里未将它纳入直接比较；附录 B 给出了不使用掩码时的对比结果。
+
+**表 5　延迟与显存占用变化（SKUT 相对 PyTorch）**
+
+| 序列长度 | 延迟降幅 | 显存占用降幅 |
+| ---: | ---: | ---: |
+| 64 | −59.29% | −19.60% |
+| 128 | −81.58% | −10.06% |
+| 192 | −85.09% | −13.24% |
+| 256 | −84.79% | −15.42% |
+| 512 | −82.27% | −18.12% |
+| 1024 | −74.85% | −15.22% |
+| 2048 | −73.10% | −9.80% |
+
+**服务器优化。** 图 7、图 8、图 9 的结果来自模拟生产峰值流量的高吞吐在线服务环境，每台主机每秒处理 29,000 个样本。该环境启用了并行推理流、动态组批、批次排队和请求去重，以准确反映线上延迟的降幅。评估指标为 p99 延迟，即在 1 分钟窗口内，99% 的请求能够完成所需的时间上限。实时低延迟系统通常监控 p99，以观察接近最坏情况的延迟，同时排除极端离群值。
+
+<Fig src={f7} caption="图 7　不同批大小和配置下，p99 延迟中的复制耗时分项" labels="横轴：批大小；纵轴：时间（ms）。图例依次为基线的 PinMem、基线的 PCIe、仅启用页锁定内存池时的 PCIe、仅启用请求去重时的 PinMem 与 PCIe，以及全部启用时的 PCIe。" />
+
+图 7 给出第 3.4.2 节的优化对 CPU 到 GPU 复制耗时的影响。PinMem 指复制到页锁定内存的延迟；PCIe 指经 PCIe 从页锁定内存复制到 GPU 的延迟。图中展示了批大小为 128 至 512 的结果。每种批大小下的四根柱分别对应基线、仅启用页锁定内存池、仅启用请求去重，以及启用全部优化。仅启用页锁定内存池和启用全部优化的两组都直接在页锁定内存中构造批次，因此 PinMem 分项为零。相比基线，启用全部优化后，批大小为 128、256、512 时的复制耗时分别减少了 85%、82%、85%。
+
+<Fig src={f8} caption="图 8　不同批大小下，各项技术的 p99 延迟比较" labels="横轴：批大小；纵轴：模型运行延迟（ms）。四组依次为基线、页锁定内存池、请求去重和全部启用。" />
+
+图 8 给出模型推理延迟的改善情况。模型运行延迟（Model Run）包括 CPU 到 GPU 的特征复制、模型前向计算和 GPU 到 CPU 的输出复制。图中比较了批大小为 128、256 和 512 时，基线、页锁定内存池、请求去重以及二者结合的结果。单独启用页锁定内存池时，延迟基本不变或略有降低，因为在高吞吐下，系统转而受限于 PCIe 带宽。单独启用请求去重时，各项延迟在所有批大小下都稳定下降。两项优化叠加后，模型运行延迟降幅最大：相比基线，批大小 128、256、512 下分别减少 75%、75%、81%。
+
+<Fig src={f9} caption="图 9　基线与最终配置的延迟缩短倍数热图" labels="各行按 p50、p90、p99 排列：模型前向为 2.3、2.2、2.2 倍；内存锁页为 46、31、37.5 倍；PCIe 复制为 2.5、1.8、1.8 倍；批次准备为 5.7、4.9、4.7 倍；排队延迟为 1360、1306、1267 倍；端到端推理延迟为 103、338、250 倍。" />
+
+图 9 展示了最终配置相对基线在 p50、p90 和 p99 延迟上的改善倍数。纵轴将端到端 RPC 延迟分解为模型前向、内存锁页、PCIe 复制、批次准备（CPU 张量构造）和排队延迟（动态组批的等待时间）。与图 7、图 8 的结果一致，模型前向、内存锁页和 PCIe 复制的延迟均有改善。请求去重还减少了需要处理的字节数，使批次准备速度提高到原来的 5 倍。小批次处理加快后，排队延迟降至约 1/1300。整体来看，端到端推理的 p50、p90 和 p99 延迟分别降至基线的 1/103、1/338 和 1/250。
+
+## 5 结论
+
+本文介绍了 TransAct V2，一套在互联网规模下处理全生命周期用户序列（O(10⁴) 个 token）、用于 CTR 预测的生产系统。计算复杂度、存储与网络成本、训练监督信号弱，是这项任务面临的三个基本问题。为此，我们采用训练与服务双路径架构、GPU 层面的服务优化，并引入下一行为损失，直接监督序列编码器。
+
+TransAct V2 部署在 Pinterest 首页信息流后，用户互动和推荐多样性均显著提高。对于工程实践，主要贡献包括可用于生产的服务技术（请求级去重、int8 量化、融合 Triton 内核、页锁定内存管理），以及完整的消融实验。我们开源了实现，供业界在推荐系统中复现全生命周期序列建模方案。
+
+## 参考文献
+
+<span id="ref-1">[1]</span> Anirudhan Badrinath, Alex Yang, Kousik Rajesh, Prabhat Agarwal, Jaewon Yang, Haoyu Chen, Jiajing Xu, Charles Rosenberg。2025。OmniSage：大规模多实体异构图表征学习（OmniSage: Large Scale, Multi-Entity Heterogeneous Graph Representation Learning）。arXiv 预印本 [arXiv:2504.17811](https://arxiv.org/abs/2504.17811)（2025）。
+
+<span id="ref-2">[2]</span> Fedor Borisyuk, Mingzhou Zhou, Qingquan Song, Siyu Zhu, Birjodh Tiwana, Ganesh Parameswaran, Siddharth Dangi, Lars Hertel, Qiang Charles Xiao, Xiaochen Hou, Yunbo Ouyang, Aman Gupta, Sheallika Singh, Dan Liu, Hailing Cheng, Lei Le, Jonathan Hung, Sathiya Keerthi, Ruoyan Wang, Fengyu Zhang, Mohit Kothari, Chen Zhu, Daqi Sun, Yun Dai, Xun Luan, Sirou Zhu, Zhiwei Wang, Neil Daftary, Qianqi Shen, Chengming Jiang, Haichao Wei, Maneesh Varshney, Amol Ghoting, Souvik Ghosh。2024。LiRank：LinkedIn 的工业级大规模排序模型（LiRank: Industrial Large Scale Ranking Models at LinkedIn）。载于第 30 届 ACM SIGKDD 知识发现与数据挖掘会议论文集（西班牙巴塞罗那，KDD ’24）。美国计算机协会（ACM），美国纽约州纽约市，4804–4815。[DOI：10.1145/3637528.3671561](https://doi.org/10.1145/3637528.3671561)。
+
+<span id="ref-3">[3]</span> Jianxin Chang, Chenbin Zhang, Zhiyi Fu, Xiaoxue Zang, Lin Guan, Jing Lu, Yiqun Hui, Dewei Leng, Yanan Niu, Yang Song, Kun Gai。2023。TWIN：快手点击率预测中面向用户全生命周期行为建模的两阶段兴趣网络（TWIN: TWo-stage Interest Network for Lifelong User Behavior Modeling in CTR Prediction at Kuaishou）。载于第 29 届 ACM SIGKDD 知识发现与数据挖掘会议论文集（美国加利福尼亚州长滩，KDD ’23）。ACM，美国纽约州纽约市，3785–3794。[DOI：10.1145/3580305.3599922](https://doi.org/10.1145/3580305.3599922)。
+
+<span id="ref-4">[4]</span> Qiwei Chen, Huan Zhao, Wei Li, Pipei Huang, Wenwu Ou。2019。阿里巴巴电商推荐中的行为序列 Transformer（Behavior Sequence Transformer for E-Commerce Recommendation in Alibaba）。载于第 1 届高维稀疏数据深度学习实践国际研讨会论文集（阿拉斯加州安克雷奇，DLP-KDD ’19）。ACM，美国纽约州纽约市，第 12 篇，4 页。[DOI：10.1145/3326937.3341261](https://doi.org/10.1145/3326937.3341261)。
+
+<span id="ref-5">[5]</span> Heng-Tze Cheng, Levent Koc, Jeremiah Harmsen, Tal Shaked, Tushar Chandra, Hrishi Aradhye, Glen Anderson, Greg Corrado, Wei Chai, Mustafa Ispir 等。2016。推荐系统中的 Wide & Deep 学习（Wide & deep learning for recommender systems）。载于第 1 届推荐系统深度学习研讨会论文集，7–10。
+
+<span id="ref-6">[6]</span> Tri Dao。2023。FlashAttention-2：通过改进并行方式和工作划分加速注意力计算（FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning）。[arXiv:2307.08691](https://arxiv.org/abs/2307.08691) [cs.LG]。
+
+<span id="ref-7">[7]</span> Yingqiang Ge, Shuya Zhao, Honglu Zhou, Changhua Pei, Fei Sun, Wenwu Ou, Yongfeng Zhang。2020。理解电商推荐系统中的回音室效应（Understanding Echo Chambers in E-commerce Recommender Systems）。载于第 43 届 ACM SIGIR 国际信息检索研究与开发会议论文集（SIGIR ’20）。ACM，2261–2270。[DOI：10.1145/3397271.3401431](https://doi.org/10.1145/3397271.3401431)。
+
+<span id="ref-8">[8]</span> Lars Hertel, Neil Daftary, Fedor Borisyuk, Aman Gupta, Rahul Mazumder。2024。利用摊销推理为深度学习推荐模型高效建模用户历史（Efficient user history modeling with amortized inference for deep learning recommendation models）。[arXiv:2412.06924](https://arxiv.org/abs/2412.06924) [cs.LG]。
+
+<span id="ref-9">[9]</span> Pin-Lun Hsu, Yun Dai, Vignesh Kothapalli, Qingquan Song, Shao Tang, Siyu Zhu, Steven Shimizu, Shivam Sahni, Haowen Ning, Yanning Chen。2025。Liger Kernel：面向大语言模型训练的高效 Triton 内核（Liger Kernel: Efficient Triton Kernels for LLM Training）。[arXiv:2410.10989](https://arxiv.org/abs/2410.10989) [cs.LG]。
+
+<span id="ref-10">[10]</span> Yi-Ping Hsu, Po-Wei Wang, Chantat Eksombatchai, Jiajing Xu。2024。借助两阶段对比式 ID 预训练缓解在线推荐系统中的单轮训练现象（Taming the One-Epoch Phenomenon in Online Recommendation System by Two-stage Contrastive ID Pre-training）。载于第 18 届 ACM 推荐系统会议论文集（意大利巴里，RecSys ’24）。ACM，美国纽约州纽约市，838–840。[DOI：10.1145/3640457.3688053](https://doi.org/10.1145/3640457.3688053)。
+
+<span id="ref-11">[11]</span> Wang-Cheng Kang, Julian McAuley。2018。基于自注意力的序列推荐（Self-attentive sequential recommendation）。载于 2018 年 IEEE 国际数据挖掘会议（ICDM）。IEEE，197–206。
+
+<span id="ref-12">[12]</span> Siddarth Malreddy, Matthew Lawhon, Usha Amrutha Nookala, Aditya Mantha, Dhruvil Deven Badani。2024。在工业约束下改进 Pinterest 的特征交互（Improving feature interactions at Pinterest under industry constraints）。arXiv 预印本 [arXiv:2412.01985](https://arxiv.org/abs/2412.01985)（2024）。
+
+<span id="ref-13">[13]</span> Vinh Nguyen, Michael Carilli, Sukru Burc Eryilmaz, Vartika Singh, Michelle Lin, Natalia Gimelshein, Alban Desmaison, Edward Yang。2021。使用 CUDA Graph 加速 PyTorch（Accelerating PyTorch with CUDA Graphs）（2021）。[PyTorch 博客](https://pytorch.org/blog/accelerating-pytorch-with-cuda-graphs/)。
+
+<span id="ref-14">[14]</span> Nikil Pancha, Andrew Zhai, Jure Leskovec, Charles Rosenberg。2022。PinnerFormer：Pinterest 用户表征的序列建模（PinnerFormer: Sequence Modeling for User Representation at Pinterest）。载于第 28 届 ACM SIGKDD 知识发现与数据挖掘会议论文集（美国华盛顿特区，KDD ’22）。ACM，美国纽约州纽约市，3702–3712。[DOI：10.1145/3534678.3539156](https://doi.org/10.1145/3534678.3539156)。
+
+<span id="ref-15">[15]</span> Qi Pi, Xiaoqiang Zhu, Guorui Zhou, Yujing Zhang, Zhe Wang, Lejian Ren, Ying Fan, Kun Gai。2020。利用全生命周期行为序列数据进行基于检索的用户兴趣建模，用于点击率预测（Search-based User Interest Modeling with Lifelong Sequential Behavior Data for Click-Through Rate Prediction）。第 29 届 ACM 国际信息与知识管理会议论文集（2020）。[Semantic Scholar：219558850](https://api.semanticscholar.org/CorpusID:219558850)。
+
+<span id="ref-16">[16]</span> Pinterest。2026。2026 年第一季度财务业绩（First Quarter 2026 Financial Results）（2026）。[财报](https://s204.q4cdn.com/369458543/files/doc_earnings/2026/q1/earnings-result/Q126-PressRelease.pdf)。月活跃用户 6.31 亿。
+
+<span id="ref-17">[17]</span> Jiarui Qin, Weinan Zhang, Xin Wu, Jiarui Jin, Yuchen Fang, Yong Yu。2020。用于点击率预测的用户行为检索（User Behavior Retrieval for Click-Through Rate Prediction）。载于第 43 届 ACM SIGIR 国际信息检索研究与开发会议论文集（SIGIR ’20）。ACM，2347–2356。[DOI：10.1145/3397271.3401440](https://doi.org/10.1145/3397271.3401440)。
+
+<span id="ref-18">[18]</span> Markus N. Rabe, Charles Staats。2022。自注意力无需 O(n²) 内存（Self-attention Does Not Need O(n²) Memory）。[arXiv:2112.05682](https://arxiv.org/abs/2112.05682) [cs.LG]。
+
+<span id="ref-19">[19]</span> Zihua Si, Lin Guan, Zhongxiang Sun, Xiaoxue Zang, Jing Lu, Yiqun Hui, Xingchao Cao, Zeyu Yang, Yichen Zheng, Dewei Leng, Kai Zheng, Chenbin Zhang, Yanan Niu, Yang Song, Kun Gai。2024。TWIN V2：扩展超长用户行为序列建模，提升快手的点击率预测效果（TWIN V2: Scaling Ultra-Long User Behavior Sequence Modeling for Enhanced CTR Prediction at Kuaishou）。载于第 33 届 ACM 国际信息与知识管理会议论文集（CIKM ’24）。ACM，4890–4897。[DOI：10.1145/3627673.3680030](https://doi.org/10.1145/3627673.3680030)。
+
+<span id="ref-20">[20]</span> Fei Sun, Jun Liu, Jian Wu, Changhua Pei, Xiao Lin, Wenwu Ou, Peng Jiang。2019。BERT4Rec：使用 Transformer 双向编码器表征的序列推荐（BERT4Rec: Sequential Recommendation with Bidirectional Encoder Representations from Transformer）。CoRR abs/1904.06690（2019）。[arXiv:1904.06690](http://arxiv.org/abs/1904.06690)。
+
+<span id="ref-21">[21]</span> Philippe Tillet。2021。Triton 简介：面向神经网络的开源 GPU 编程（Introducing Triton: Open-source GPU programming for neural networks）（2021）。[OpenAI](https://openai.com/index/triton/)。
+
+<span id="ref-22">[22]</span> Philippe Tillet, H. T. Kung, David Cox。2019。Triton：用于分块神经网络计算的中间语言和编译器（Triton: an intermediate language and compiler for tiled neural network computations）。载于第 3 届 ACM SIGPLAN 机器学习与编程语言国际研讨会论文集（美国亚利桑那州菲尼克斯，MAPL 2019）。ACM，美国纽约州纽约市，10–19。[DOI：10.1145/3315508.3329973](https://doi.org/10.1145/3315508.3329973)。
+
+<span id="ref-23">[23]</span> Yuyan Wang, Cheenar Banerjee, Samer Chucri, Fabio Soldo, Sriraj Badam, Ed H. Chi, Minmin Chen。2024。超越物品间的差异：在推荐系统中按意图实现多样化（Beyond Item Dissimilarities: Diversifying by Intent in Recommender Systems）。[arXiv:2405.12327](https://arxiv.org/abs/2405.12327) [cs.IR]。
+
+<span id="ref-24">[24]</span> Erik Wijmans, Brody Huval, Alexander Hertzberg, Vladlen Koltun, Philipp Krähenbühl。2024。削减大词表语言模型中的损失计算开销（Cut Your Losses in Large-Vocabulary Language Models）。[arXiv:2411.09009](https://arxiv.org/abs/2411.09009) [cs.LG]。
+
+<span id="ref-25">[25]</span> Mark Wilhelm, Ajith Ramanathan, Alexander Bonomo, Sagar Jain, Ed H. Chi, Jennifer Gillenwater。2018。在 YouTube 上利用行列式点过程实现多样化推荐（Practical Diversified Recommendations on YouTube with Determinantal Point Processes）。载于第 27 届 ACM 国际信息与知识管理会议论文集（意大利都灵，CIKM ’18）。ACM，美国纽约州纽约市，2165–2173。[DOI：10.1145/3269206.3272018](https://doi.org/10.1145/3269206.3272018)。
+
+<span id="ref-26">[26]</span> Xue Xia, Pong Eksombatchai, Nikil Pancha, Dhruvil Deven Badani, Po-Wei Wang, Neng Gu, Saurabh Vishwas Joshi, Nazanin Farahpour, Zhiyuan Zhang, Andrew Zhai。2023。TransAct：Pinterest 推荐中基于 Transformer 的实时用户行为模型（TransAct: Transformer-based Realtime User Action Model for Recommendation at Pinterest）。载于第 29 届 ACM SIGKDD 知识发现与数据挖掘会议论文集（美国加利福尼亚州长滩，KDD ’23）。ACM，美国纽约州纽约市，5249–5259。[DOI：10.1145/3580305.3599918](https://doi.org/10.1145/3580305.3599918)。
+
+<span id="ref-27">[27]</span> Xue Xia, Saurabh Vishwas Joshi, Kousik Rajesh, Kangnan Li, Yangyi Lu, Nikil Pancha, Dhruvil Deven Badani, Jiajing Xu, Pong Eksombatchai。2025。TransAct V2：Pinterest 推荐中的用户全生命周期行为序列建模（TransAct V2: Lifelong User Action Sequence Modeling on Pinterest Recommendation）。[arXiv:2506.02267](https://arxiv.org/abs/2506.02267) [cs.IR]。
+
+<span id="ref-28">[28]</span> Jiajing Xu, Andrew Zhai, Charles Rosenberg。2022。重新思考 Pinterest 的个性化排序：一种端到端方法（Rethinking Personalized Ranking at Pinterest: An End-to-End Approach）。载于第 16 届 ACM 推荐系统会议论文集（美国华盛顿州西雅图，RecSys ’22）。ACM，美国纽约州纽约市，502–505。[DOI：10.1145/3523227.3547394](https://doi.org/10.1145/3523227.3547394)。
+
+<span id="ref-29">[29]</span> Rengan Xu, Junjie Yang, Yifan Xu, Hong Li, Xing Liu, Devashish Shankar, Haoci Zhang, Meng Liu, Boyang Li, Yuxi Hu, Mingwei Tang, Zehua Zhang, Tunhou Zhang, Dai Li, Sijia Chen, Gian-Paolo Musumeci, Jiaqi Zhai, Bill Zhu, Hong Yan, Srihari Reddy。2024。使用 Jagged Flash Attention 提升大规模推荐系统的性能和可扩展性（Enhancing Performance and Scalability of Large-Scale Recommendation Systems with Jagged Flash Attention）。载于第 18 届 ACM 推荐系统会议（RecSys ’24）。ACM，778–780。[DOI：10.1145/3640457.3688040](https://doi.org/10.1145/3640457.3688040)。
+
+<span id="ref-30">[30]</span> Jing Yan, Liu Jiang, Jianfei Cui, Zhichen Zhao, Xingyan Bin, Feng Zhang, Zuotao Liu。2024。Trinity：将多种兴趣、长尾兴趣与长期兴趣融为一体（Trinity: Syncretizing Multi-/Long-tail/Long-term Interests All in One）。[arXiv:2402.02842](https://arxiv.org/abs/2402.02842) [cs.IR]。
+
+<span id="ref-31">[31]</span> Rex Ying, Ruining He, Kaifeng Chen, Pong Eksombatchai, William L. Hamilton, Jure Leskovec。2018。面向互联网规模推荐系统的图卷积神经网络（Graph Convolutional Neural Networks for Web-Scale Recommender Systems）。载于第 24 届 ACM SIGKDD 国际知识发现与数据挖掘会议论文集（英国伦敦，KDD ’18）。ACM，美国纽约州纽约市，974–983。[DOI：10.1145/3219819.3219890](https://doi.org/10.1145/3219819.3219890)。
+
+<span id="ref-32">[32]</span> Jiaqi Zhai, Lucy Liao, Xing Liu, Yueming Wang, Rui Li, Xuan Cao, Leon Gao, Zhaojie Gong, Fangda Gu, Michael He, Yinghai Lu, Yu Shi。2024。行动胜于言辞：用于生成式推荐的万亿参数序列转导器（Actions Speak Louder than Words: Trillion-Parameter Sequential Transducers for Generative Recommendations）。[arXiv:2402.17152](https://arxiv.org/abs/2402.17152) [cs.LG]。
+
+## 附录 A　NAL 的建模设计细节
+
+在标准自注意力中，所有 token 都可以相互关注。我们采用因果掩码，将每个 token 的注意范围限制在此前的 token，防止下一行为预测中的信息泄漏。例如，预测第 t 次行为时，模型只能看到第 0 至第 t−1 次行为。
+
+下一行为预测采用何种损失函数也很重要。分类任务常用交叉熵；我们采用采样 softmax 损失，因为它允许更灵活地调整式（5）中的正负样本比例，并且在实验中始终取得了更好的效果。
+
+正样本取自 <Eq inline tex={String.raw`S_{RT}[:r]`} /> 中所有行为类型为正向互动的 token。对负样本，我们考察了两种方法。第一种是批内随机负采样：从与用户 <Eq inline tex={String.raw`u_i`} /> 同一批次的用户中随机选一个 <Eq inline tex={String.raw`u_j`} />，再从其序列中挑选 N 条 Pin。这里的假设是，同一批次中不同用户感兴趣的内容通常有所不同。第二种是曝光负采样：从 <Eq inline tex={String.raw`S_{\mathrm{imp}}`} /> 中选取当前用户看过却没有进一步互动的 Pin，此类曝光暗示用户兴趣较低。第 4.4.2 节的结果表明，曝光负样本更难区分，也更有效，能进一步改善排序效果。
+
+### A.1 NAL 的补充消融实验
+
+#### A.1.1 NAL 损失权重
+
+我们调整了式（7）中的损失权重 <Eq inline tex={String.raw`w_{\mathrm{NAL}}`} />。如表 6 所示，为了在下一行为损失任务与多头预测任务之间保持平衡，需要调节 NAL 的权重。这一平衡很重要，因为下一行为预测是辅助任务，多头预测才是排序模型的主要目标。权重过大时，NAL 对训练的影响过强，多头预测效果会下降；权重过小时，NAL 的贡献几乎可以忽略。根据消融实验，<Eq inline tex={String.raw`w_{\mathrm{NAL}}=0.01`} /> 最适合本文模型。不同应用中的损失数值量级不同，因此其他模型和数据集的最优权重也可能有所不同。
+
+**表 6　NAL 损失权重调优的离线评估（曝光负样本；∗ 表示统计上不显著）**
+
+| NAL 损失权重 | HIT@3/转存 | HIT@3/隐藏 |
+| ---: | ---: | ---: |
+| 0.0001 | +0.58% | −2.09% |
+| 0.001 | +0.86% | −2.6% |
+| 0.01 | +1.10% | −2.39% |
+| 0.1 | +0.54% | −2.39% |
+
+#### A.1.2 NAL 损失类型
+
+表 7 显示，采样 softmax 损失优于交叉熵损失。分类任务最常采用交叉熵，例如本文对正向或负向行为的预测。采样 softmax 则允许精细调节正负样本数量之比，如式（5）所示。多出的这个自由度使模型持续获得更好的效果。
+
+如表 7 所示，与交叉熵损失相比，采样 softmax 损失取得了更好的结果。这个优势表明，调整采样比例有助于改善分类效果。
+
+**表 7　NAL 损失类型的离线评估（∗ 表示统计上不显著）**
+
+| NAL 损失类型 | HIT@3/转存 | HIT@3/隐藏 |
+| --- | ---: | ---: |
+| 交叉熵 | −1.31% | 0.27%∗ |
+| 采样 softmax | 0.18% | −1.84% |
+
+## 附录 B　SKUT 的补充消融实验
+
+表 8 显示，固定序列长度为 192 后，在不同批大小下，SKUT 均优于 PyTorch 的内存高效实现。由于 FlashAttention-2 不支持自定义掩码，无法直接用于本文的任务，我们在不使用掩码的条件下将其与 SKUT 做了性能对比。与不带注意力掩码的 FlashAttention-2 Transformer 相比，SKUT 的优势明显：延迟降低 66.4%，显存占用减少 5.5%。
+
+**表 8　不同批大小下的延迟与显存占用变化（SKUT 相对 PyTorch [18]）**
+
+| 批大小 | 延迟降幅 | 显存占用降幅 |
+| ---: | ---: | ---: |
+| 16 | −60.36% | −1.34% |
+| 32 | −65.96% | −3.20% |
+| 64 | −76.79% | −4.45% |
+| 128 | −82.79% | −8.80% |
+| 256 | −85.09% | −13.24% |
+| 512 | −86.69% | −23.01% |
+| 1024 | −87.28% | −31.47% |
+| 2048 | −87.79% | −38.55% |
